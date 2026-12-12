@@ -1,0 +1,15 @@
+[package]
+name = "photo-tools-jni"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "JNI bridge from the Photo Tools Android app to photo-tools-core."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "photo_tools"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+photo-tools-core = { path = "../core" }

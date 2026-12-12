@@ -1,0 +1,36 @@
+/target/
+**/target/
+
+# Android build output and the native library produced by cargo-ndk.
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+*.so
+*.apk
+*.aab
+*.aar
+
+# Sample photos, crop outputs, and detection overlays stay out of git.
+# Fixture tests read paths from PHOTO_TOOLS_FIXTURE* and skip when unset.
+# CI does not download them. Vector icons under res/ are the only images
+# that may be tracked, and those are XML.
+uploads/
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.png
+!**/res/**/*.png
+
+# Binaries the build creates locally and must not be committed.
+*.jar
+*.keystore
+*.jks
+signing/
+
+.idea/
+*.iml
+.DS_Store
+*.log

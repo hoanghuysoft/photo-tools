@@ -1,0 +1,19 @@
+[package]
+name = "photo-tools-core"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Find the sharp photo inside a story frame and crop the JPEG without re-encoding."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+png = "0.17"
+turbojpeg = "1.5"
+
+[dev-dependencies]
+png = "0.17"
+turbojpeg = "1.5"
+
+[[bin]]
+name = "crop-fixture"
+path = "src/bin/crop_fixture.rs"

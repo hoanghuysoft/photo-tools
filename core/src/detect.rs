@@ -1,0 +1,1076 @@
+//! Find the sharp photo pasted on a blurred story frame.
+//!
+//! Coarse search runs on a half-resolution luma image. A photo edge is a long,
+//! straight step where the backdrop blur stops, not a short high-contrast
+//! sticker. Each surviving edge is then refined at full resolution and pulled
+//! in by a pixel when the border sample is still a blend with the backdrop.
+
+use crate::image::RgbImage;
+use crate::ratio::{closest_ratio, within_confirmation, AspectRatio};
+use crate::{decode_rgb, Rect};
+
+/// Below this, the app should open the manual crop instead of saving.
+pub const LOW_CONFIDENCE: f64 = 0.5;
+
+pub fn is_low_confidence(confidence: f64) -> bool {
+    confidence < LOW_CONFIDENCE
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Edge::Left => "left",
+            Edge::Right => "right",
+            Edge::Top => "top",
+            Edge::Bottom => "bottom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detection {
+    pub rect: Rect,
+    pub ratio: Option<AspectRatio>,
+    pub aspect: f64,
+    pub ratio_error: f64,
+    pub confirmed: bool,
+    pub weak_edge: Option<Edge>,
+    pub snapped: bool,
+    /// 0–1. High means the four sides are long, straight, and sharper than the surround.
+    pub confidence: f64,
+}
+
+pub fn detect_jpeg(jpeg: &[u8]) -> Result<Option<Detection>, crate::Error> {
+    Ok(detect_rgb(&decode_rgb(jpeg)?))
+}
+
+pub fn detect_rgb(image: &RgbImage) -> Option<Detection> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if width < 64 || height < 64 {
+        return None;
+    }
+    let luma = to_luma(&image.data);
+    let detail = detail_map(&luma, width, height);
+    let scale = if width.max(height) > 900 { 2 } else { 1 };
+    let (cw, ch, coarse) = downsample(&luma, width, height, scale);
+    let vertical = line_scores(&coarse, cw, ch, true);
+    if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
+        let mut ranked = vertical.clone();
+        ranked.sort_by(|a, b| line_score(b).total_cmp(&line_score(a)));
+        for line in ranked.iter().take(6) {
+            eprintln!(
+                "  V x={} votes={} span={}-{} contrast={:.2}",
+                line.at * scale,
+                line.votes,
+                line.span_lo * scale,
+                line.span_hi * scale,
+                line.contrast
+            );
+        }
+    }
+    let (left_c, right_c, left_votes, right_votes, y_span_lo, y_span_hi) =
+        best_vertical_pair(&vertical, cw, ch)?;
+    let horizontal = line_scores_between(&coarse, cw, ch, left_c, right_c);
+    let (top_c, bottom_c, top_votes, bottom_votes) =
+        best_horizontal_pair(&horizontal, ch, left_c, right_c, y_span_lo, y_span_hi)?;
+
+    let mut left = refine_vertical(&luma, width, height, left_c * scale, top_c * scale, bottom_c * scale, scale, true);
+    let mut right = refine_vertical(&luma, width, height, right_c * scale, top_c * scale, bottom_c * scale, scale, false);
+    let mut top = refine_horizontal(&luma, width, height, top_c * scale, left, right, scale, true);
+    let mut bottom = refine_horizontal(&luma, width, height, bottom_c * scale, left, right, scale, false);
+    if right <= left + 16 || bottom <= top + 16 {
+        return None;
+    }
+
+    let strengths = [
+        edge_strength(&luma, width, left, top, bottom, true, true),
+        edge_strength(&luma, width, right, top, bottom, true, false),
+        edge_strength(&luma, width, top, left, right, false, true),
+        edge_strength(&luma, width, bottom, left, right, false, false),
+    ];
+    let soft = soft_edges(&luma, width, left, top, right, bottom, &strengths);
+
+    let mut rect = Rect {
+        x: left as u32,
+        y: top as u32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    };
+    let mut ratio = None;
+    let mut ratio_error = 0.0;
+    let mut confirmed = false;
+    let mut weak_edge = None;
+    let mut snapped = false;
+    if let Some((nearest, error)) = closest_ratio(rect.width, rect.height) {
+        ratio_error = error;
+        if error > 0.01 && error <= 0.04 {
+            let candidates = if soft.len() == 1 {
+                vec![soft[0]]
+            } else {
+                vec![Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
+            };
+            let mut chosen = None;
+            for edge in candidates {
+                if let Some(placed) = snap_weak_edge(rect, edge, width as u32, height as u32) {
+                    let distance = match edge {
+                        Edge::Left => (rect.x as i32 - placed.0.x as i32).abs(),
+                        Edge::Right => (rect.right() as i32 - placed.0.right() as i32).abs(),
+                        Edge::Top => (rect.y as i32 - placed.0.y as i32).abs(),
+                        Edge::Bottom => (rect.bottom() as i32 - placed.0.bottom() as i32).abs(),
+                    };
+                    if chosen.as_ref().map(|(d, _, _)| distance < *d).unwrap_or(true) {
+                        chosen = Some((distance, edge, placed));
+                    }
+                }
+            }
+            if let Some((_, edge, placed)) = chosen {
+                rect = placed.0;
+                ratio = Some(placed.1);
+                ratio_error = placed.2;
+                confirmed = true;
+                snapped = true;
+                weak_edge = Some(edge);
+                left = rect.x as usize;
+                top = rect.y as usize;
+                right = rect.right() as usize;
+                bottom = rect.bottom() as usize;
+            }
+        } else if within_confirmation(error) {
+            ratio = Some(nearest);
+            confirmed = true;
+        }
+    }
+
+    extend_smooth_top(&luma, &detail, width, height, &mut left, &mut top, &mut right, &mut bottom, &mut snapped, &mut weak_edge);
+    inset_blends(&luma, width, height, &mut left, &mut top, &mut right, &mut bottom);
+    if right <= left + 16 || bottom <= top + 16 {
+        return None;
+    }
+    rect = Rect {
+        x: left as u32,
+        y: top as u32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    };
+    if !rect.contains_origin(width as u32, height as u32) {
+        return None;
+    }
+    let contrast = sharpness_ratio(&detail, width, height, rect);
+    if contrast < 1.02 {
+        if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
+            eprintln!("reject contrast {contrast:.2} {rect:?}");
+        }
+        return None;
+    }
+    // Recompute the ratio label after the inset, which can move an edge by a pixel.
+    if let Some((nearest, error)) = closest_ratio(rect.width, rect.height) {
+        ratio_error = error;
+        if within_confirmation(error) {
+            ratio = Some(nearest);
+            confirmed = true;
+        } else if !snapped {
+            ratio = None;
+            confirmed = false;
+        }
+    }
+    let confidence = confidence_of(
+        left_votes,
+        right_votes,
+        top_votes,
+        bottom_votes,
+        (bottom - top) as f64,
+        (right - left) as f64,
+        ratio_error,
+        contrast,
+        snapped,
+    );
+    if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
+        eprintln!(
+            "detect {rect:?} ratio={ratio:?} conf={confidence:.3} contrast={contrast:.2} soft={soft:?}"
+        );
+    }
+    Some(Detection {
+        rect,
+        ratio,
+        aspect: rect.width as f64 / rect.height as f64,
+        ratio_error,
+        confirmed,
+        weak_edge,
+        snapped,
+        confidence,
+    })
+}
+
+/// True when every side of `rect` is closer to the photo interior than to the backdrop.
+pub fn border_is_clean(image: &RgbImage, rect: Rect) -> bool {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if !rect.contains_origin(image.width, image.height) {
+        return false;
+    }
+    let luma = to_luma(&image.data);
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let x1 = rect.right() as usize;
+    let y1 = rect.bottom() as usize;
+    clean_side(&luma, width, x0, y0, y1, true, true, x0 > 2)
+        && clean_side(&luma, width, x1 - 1, y0, y1, true, false, x1 + 1 < width)
+        && clean_side(&luma, width, y0, x0, x1, false, true, y0 > 2)
+        && clean_side(&luma, width, y1 - 1, x0, x1, false, false, y1 + 1 < height)
+}
+
+fn clean_side(
+    luma: &[u8],
+    width: usize,
+    edge: usize,
+    start: usize,
+    end: usize,
+    vertical: bool,
+    outward_low: bool,
+    has_outside: bool,
+) -> bool {
+    if !has_outside || end <= start + 4 {
+        return true;
+    }
+    let mut photo = 0u32;
+    let mut backdrop = 0u32;
+    let step = ((end - start) / 48).max(1);
+    let mut cursor = start;
+    while cursor < end {
+        let (edge_v, inside, outside) = if vertical {
+            let inside_x = if outward_low { edge + 3 } else { edge.saturating_sub(3) };
+            let outside_x = if outward_low { edge - 2 } else { edge + 2 };
+            (
+                luma[cursor * width + edge] as i32,
+                luma[cursor * width + inside_x.min(width - 1)] as i32,
+                luma[cursor * width + outside_x.min(width - 1)] as i32,
+            )
+        } else {
+            let inside_y = if outward_low { edge + 3 } else { edge.saturating_sub(3) };
+            let outside_y = if outward_low { edge - 2 } else { edge + 2 };
+            (
+                luma[edge * width + cursor] as i32,
+                luma[inside_y * width + cursor] as i32,
+                luma[outside_y * width + cursor] as i32,
+            )
+        };
+        let to_out = (edge_v - outside).abs();
+        let to_in = (edge_v - inside).abs();
+        if to_out + to_in >= 8 {
+            if to_in <= to_out {
+                photo += 1;
+            } else {
+                backdrop += 1;
+            }
+        }
+        cursor += step;
+    }
+    if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() && backdrop * 3 > photo.max(1) * 2 {
+        eprintln!("dirty edge={edge} vertical={vertical} photo={photo} backdrop={backdrop}");
+    }
+    backdrop * 3 <= photo.max(1) * 2
+}
+
+#[derive(Clone)]
+struct Line {
+    at: usize,
+    votes: u32,
+    span_lo: usize,
+    span_hi: usize,
+    contrast: f32,
+}
+
+fn best_vertical_pair(lines: &[Line], width: usize, height: usize) -> Option<(usize, usize, u32, u32, usize, usize)> {
+    let min_span = width * 28 / 100;
+    let max_span = width * 94 / 100;
+    let mut order: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].votes > 0).collect();
+    order.sort_by(|a, b| line_score(&lines[*b]).total_cmp(&line_score(&lines[*a])));
+    order.truncate(10);
+    let mut best: Option<(f32, usize, usize)> = None;
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            let (l, r) = if lines[order[i]].at < lines[order[j]].at {
+                (order[i], order[j])
+            } else {
+                (order[j], order[i])
+            };
+            let span = lines[r].at - lines[l].at;
+            if span < min_span || span > max_span {
+                continue;
+            }
+            // The two vertical seams should cover a similar band of rows.
+            let overlap = overlap(lines[l].span_lo, lines[l].span_hi, lines[r].span_lo, lines[r].span_hi);
+            let shorter = (lines[l].span_hi - lines[l].span_lo).min(lines[r].span_hi - lines[r].span_lo).max(1);
+            if overlap * 100 < shorter * 40 {
+                continue;
+            }
+            if lines[l].span_hi - lines[l].span_lo < height * 12 / 100 {
+                continue;
+            }
+            let score = line_score(&lines[l]) + line_score(&lines[r]);
+            if best.map(|(s, _, _)| score > s).unwrap_or(true) {
+                best = Some((score, l, r));
+            }
+        }
+    }
+    let (_, l, r) = best?;
+    let y_lo = lines[l].span_lo.min(lines[r].span_lo);
+    let y_hi = lines[l].span_hi.max(lines[r].span_hi);
+    Some((lines[l].at, lines[r].at, lines[l].votes, lines[r].votes, y_lo, y_hi))
+}
+
+fn best_horizontal_pair(
+    lines: &[Line],
+    height: usize,
+    left: usize,
+    right: usize,
+    y_span_lo: usize,
+    y_span_hi: usize,
+) -> Option<(usize, usize, u32, u32)> {
+    let min_span = height * 12 / 100;
+    let max_span = height * 92 / 100;
+    let width_span = (right - left).max(1);
+    let usable: Vec<&Line> = lines
+        .iter()
+        .filter(|line| {
+            let cover = overlap(line.span_lo, line.span_hi, left, right);
+            cover * 100 >= width_span * 50 && line.votes > 8
+        })
+        .collect();
+    let fallback: Vec<&Line> = lines.iter().collect();
+    let pool: &[&Line] = if usable.len() >= 2 { &usable } else { &fallback };
+    // Prefer the seam nearest the vertical edges' own extent, so a sticker or a
+    // horizon inside the photo does not replace the outer border.
+    let window = (height / 6).max(6);
+    let near = |line: &Line, anchor: usize| (line.at as i32 - anchor as i32).unsigned_abs() <= window as u32;
+    let top_best = pool.iter().copied().filter(|line| near(line, y_span_lo)).map(line_score).fold(0.0f32, f32::max);
+    let bot_best = pool.iter().copied().filter(|line| near(line, y_span_hi)).map(line_score).fold(0.0f32, f32::max);
+    let mut top: Option<&Line> = None;
+    let mut bottom: Option<&Line> = None;
+    for line in pool.iter().copied() {
+        // Outermost seam that is still a real edge, so a brighter line inside
+        // the photo (a sink, a horizon) does not replace the border.
+        if near(line, y_span_lo) && line_score(line) >= top_best * 0.45 {
+            if top.map(|cur| line.at < cur.at).unwrap_or(true) {
+                top = Some(line);
+            }
+        }
+        if near(line, y_span_hi) && line_score(line) >= bot_best * 0.45 {
+            if bottom.map(|cur| line.at > cur.at).unwrap_or(true) {
+                bottom = Some(line);
+            }
+        }
+    }
+    if let (Some(top), Some(bottom)) = (top, bottom) {
+        if bottom.at > top.at + min_span && bottom.at - top.at < max_span {
+            return Some((top.at, bottom.at, top.votes, bottom.votes));
+        }
+    }
+    let mut best: Option<(f32, usize, usize, u32, u32)> = None;
+    for i in 0..pool.len() {
+        for j in i + 1..pool.len() {
+            let (t, b) = if pool[i].at < pool[j].at { (pool[i], pool[j]) } else { (pool[j], pool[i]) };
+            let span = b.at - t.at;
+            if span < min_span || span > max_span {
+                continue;
+            }
+            let score = line_score(t) + line_score(b);
+            if best.map(|(s, _, _, _, _)| score > s).unwrap_or(true) {
+                best = Some((score, t.at, b.at, t.votes, b.votes));
+            }
+        }
+    }
+    let (_, t, b, tv, bv) = best?;
+    Some((t, b, tv, bv))
+}
+
+fn line_score(line: &Line) -> f32 {
+    line.votes as f32 * (1.0 + line.contrast.max(0.0))
+}
+
+fn overlap(a0: usize, a1: usize, b0: usize, b1: usize) -> usize {
+    a1.min(b1).saturating_sub(a0.max(b0))
+}
+
+fn line_scores(luma: &[u8], width: usize, height: usize, vertical: bool) -> Vec<Line> {
+    if vertical {
+        (1..width - 1)
+            .filter_map(|x| score_vertical(luma, width, height, x))
+            .collect()
+    } else {
+        (1..height - 1)
+            .filter_map(|y| score_horizontal(luma, width, height, y, 0, width))
+            .collect()
+    }
+}
+
+fn line_scores_between(luma: &[u8], width: usize, height: usize, left: usize, right: usize) -> Vec<Line> {
+    let x0 = left.min(right).saturating_add(1);
+    let x1 = right.max(left);
+    (1..height - 1)
+        .filter_map(|y| score_horizontal(luma, width, height, y, x0, x1))
+        .collect()
+}
+
+fn score_vertical(luma: &[u8], width: usize, height: usize, x: usize) -> Option<Line> {
+    let mut votes = 0u32;
+    let mut ys = Vec::new();
+    for y in 1..height - 1 {
+        let here = step_x(luma, width, x, y);
+        if here < 4 {
+            continue;
+        }
+        if here >= step_x(luma, width, x - 1, y) && here >= step_x(luma, width, (x + 1).min(width - 1), y) {
+            votes += 1;
+            ys.push(y);
+        }
+    }
+    finish_line(x, votes, &ys, (height / 20).max(12) as u32, true, luma, width, height)
+}
+
+fn score_horizontal(luma: &[u8], width: usize, height: usize, y: usize, x0: usize, x1: usize) -> Option<Line> {
+    if x1 <= x0 + 4 || y == 0 || y + 1 >= height {
+        return None;
+    }
+    let mut votes = 0u32;
+    let mut xs = Vec::new();
+    for x in x0..x1 {
+        let here = step_y(luma, width, x, y);
+        if here < 4 {
+            continue;
+        }
+        let above = if y > 0 { step_y(luma, width, x, y - 1) } else { 0 };
+        let below = if y + 1 < height { step_y(luma, width, x, y + 1) } else { 0 };
+        if here >= above && here >= below {
+            votes += 1;
+            xs.push(x);
+        }
+    }
+    let min_votes = ((x1 - x0) / 8).max(12) as u32;
+    finish_line(y, votes, &xs, min_votes, false, luma, width, height)
+}
+
+fn finish_line(
+    at: usize,
+    votes: u32,
+    samples: &[usize],
+    min_votes: u32,
+    vertical: bool,
+    luma: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<Line> {
+    if votes < min_votes || samples.len() < 8 {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let lo = sorted[sorted.len() / 10];
+    let hi = sorted[sorted.len() * 9 / 10];
+    let span = hi.saturating_sub(lo);
+    let min_span = if vertical { height * 12 / 100 } else { width * 22 / 100 };
+    if span < min_span {
+        return None;
+    }
+    // Stickers are short. A real photo edge's votes stretch along most of the photo.
+    if votes * 5 < span as u32 {
+        return None;
+    }
+    let (outside, inside) = if vertical {
+        let left = mean_detail_cols(luma, width, at.saturating_sub(5), at, lo, hi);
+        let right = mean_detail_cols(luma, width, at, (at + 5).min(width), lo, hi);
+        if right > left { (left, right) } else { (right, left) }
+    } else {
+        let above = mean_detail_rows(luma, width, height, at.saturating_sub(5), at, lo, hi);
+        let below = mean_detail_rows(luma, width, height, at, (at + 5).min(height), lo, hi);
+        if below > above { (above, below) } else { (below, above) }
+    };
+    // A checkerboard edge inside the photo is textured on both sides. A real
+    // border has blur on at least one side, even when the photo itself is smooth.
+    if outside > 3.0 && inside > 3.0 && inside < outside * 1.35 {
+        return None;
+    }
+    let contrast = (inside - outside).abs().max(0.15);
+    Some(Line {
+        at,
+        votes,
+        span_lo: lo,
+        span_hi: hi,
+        contrast,
+    })
+}
+
+fn mean_detail_cols(luma: &[u8], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> f32 {
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for y in y0..y1 {
+        for x in x0..x1.saturating_sub(1) {
+            sum += step_x(luma, width, x + 1, y) as u64;
+            n += 1;
+        }
+    }
+    if n == 0 { 0.0 } else { sum as f32 / n as f32 }
+}
+
+fn mean_detail_rows(luma: &[u8], width: usize, height: usize, y0: usize, y1: usize, x0: usize, x1: usize) -> f32 {
+    if y1 <= y0 || x1 <= x0 {
+        return 0.0;
+    }
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for y in y0..y1.saturating_sub(1).min(height.saturating_sub(1)) {
+        for x in x0..x1 {
+            sum += step_y(luma, width, x, y + 1) as u64;
+            n += 1;
+        }
+    }
+    if n == 0 { 0.0 } else { sum as f32 / n as f32 }
+}
+
+fn step_x(luma: &[u8], width: usize, x: usize, y: usize) -> u16 {
+    if x == 0 || x >= width {
+        return 0;
+    }
+    luma[y * width + x].abs_diff(luma[y * width + x - 1]) as u16
+}
+
+fn step_y(luma: &[u8], width: usize, x: usize, y: usize) -> u16 {
+    if y == 0 {
+        return 0;
+    }
+    luma[y * width + x].abs_diff(luma[(y - 1) * width + x]) as u16
+}
+
+fn refine_vertical(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    rough: usize,
+    top: usize,
+    bottom: usize,
+    scale: usize,
+    is_left: bool,
+) -> usize {
+    let y0 = top.min(bottom).min(height.saturating_sub(1));
+    let y1 = bottom.max(top).min(height);
+    let lo = rough.saturating_sub(scale * 3 + 4).max(1);
+    let hi = (rough + scale * 3 + 4).min(width - 1);
+    let mut best_x = rough.clamp(lo, hi);
+    let mut best = 0u32;
+    for x in lo..=hi {
+        let mut score = 0u32;
+        for y in y0..y1 {
+            let here = step_x(luma, width, x, y) as u32;
+            if here < 6 {
+                continue;
+            }
+            let outside = if is_left {
+                step_x(luma, width, x.saturating_sub(2), y) as u32
+            } else {
+                step_x(luma, width, (x + 2).min(width - 1), y) as u32
+            };
+            let inside = if is_left {
+                step_x(luma, width, (x + 2).min(width - 1), y) as u32
+            } else {
+                step_x(luma, width, x.saturating_sub(2), y) as u32
+            };
+            if inside > outside.saturating_mul(2).saturating_add(3) {
+                score += here;
+            }
+        }
+        if score > best {
+            best = score;
+            best_x = x;
+        }
+    }
+    // `best_x` is the pixel on the right of the step.
+    if is_left {
+        best_x
+    } else {
+        best_x.saturating_sub(1)
+    }
+}
+
+fn refine_horizontal(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    rough: usize,
+    left: usize,
+    right: usize,
+    scale: usize,
+    is_top: bool,
+) -> usize {
+    let x0 = left.min(right);
+    let x1 = right.max(left).min(width);
+    let lo = rough.saturating_sub(scale * 3 + 4).max(1);
+    let hi = (rough + scale * 3 + 4).min(height - 1);
+    let mut best_y = rough.clamp(lo, hi);
+    let mut best = 0u32;
+    for y in lo..=hi {
+        let mut score = 0u32;
+        for x in x0..x1 {
+            let here = step_y(luma, width, x, y) as u32;
+            if here < 6 {
+                continue;
+            }
+            let outside = if is_top {
+                step_y(luma, width, x, y.saturating_sub(2)) as u32
+            } else {
+                step_y(luma, width, x, (y + 2).min(height - 1)) as u32
+            };
+            let inside = if is_top {
+                step_y(luma, width, x, (y + 2).min(height - 1)) as u32
+            } else {
+                step_y(luma, width, x, y.saturating_sub(2)) as u32
+            };
+            if inside > outside.saturating_mul(2).saturating_add(3) {
+                score += here;
+            }
+        }
+        if score > best {
+            best = score;
+            best_y = y;
+        }
+    }
+    if is_top {
+        best_y
+    } else {
+        best_y.saturating_sub(1)
+    }
+}
+
+fn edge_strength(
+    luma: &[u8],
+    width: usize,
+    edge: usize,
+    start: usize,
+    end: usize,
+    vertical: bool,
+    _outward_low: bool,
+) -> u32 {
+    let mut strong = 0u32;
+    let step = ((end.saturating_sub(start)) / 80).max(1);
+    let mut cursor = start;
+    while cursor < end {
+        let value = if vertical {
+            step_x(luma, width, edge, cursor.min(luma.len() / width - 1))
+        } else if edge < luma.len() / width {
+            step_y(luma, width, cursor.min(width - 1), edge)
+        } else {
+            0
+        };
+        if value >= 8 {
+            strong += 1;
+        }
+        cursor += step;
+    }
+    strong
+}
+
+fn soft_edges(
+    luma: &[u8],
+    width: usize,
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+    strengths: &[u32; 4],
+) -> Vec<Edge> {
+    let edges = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+    let mut indexed: Vec<(usize, u32)> = strengths.iter().copied().enumerate().collect();
+    indexed.sort_by_key(|(_, strength)| *strength);
+    let mut soft = Vec::new();
+    if indexed[0].1 * 10 < indexed[1].1.max(1) * 7 {
+        soft.push(edges[indexed[0].0]);
+    }
+    let spreads = [
+        outward_support(luma, width, left, top, bottom, true, true),
+        outward_support(luma, width, right, top, bottom, true, false),
+        outward_support(luma, width, top, left, right, false, true),
+        outward_support(luma, width, bottom, left, right, false, false),
+    ];
+    for (index, spread) in spreads.iter().enumerate() {
+        if *spread >= 10 && !soft.contains(&edges[index]) {
+            soft.push(edges[index]);
+        }
+    }
+    soft
+}
+
+fn outward_support(
+    luma: &[u8],
+    width: usize,
+    edge: usize,
+    start: usize,
+    end: usize,
+    vertical: bool,
+    outward_low: bool,
+) -> usize {
+    // How far the step stays large on the backdrop side of a feathered edge.
+    let mut support = 0usize;
+    let gate = edge_strength(luma, width, edge, start, end, vertical, outward_low).max(1);
+    let _ = gate;
+    for delta in 1..24 {
+        let at = if outward_low {
+            edge.saturating_sub(delta)
+        } else {
+            edge + delta
+        };
+        if at == 0 || at >= if vertical { width } else { luma.len() / width } {
+            break;
+        }
+        let strength = edge_strength(luma, width, at, start, end, vertical, outward_low);
+        let center = edge_strength(luma, width, edge, start, end, vertical, outward_low).max(1);
+        if strength * 100 > center * 35 {
+            support = delta;
+        } else {
+            break;
+        }
+    }
+    support
+}
+
+fn row_detail(detail: &[u16], width: usize, y: usize, x0: usize, x1: usize) -> f64 {
+    if x1 <= x0 || y * width >= detail.len() {
+        return 0.0;
+    }
+    let mut sum = 0u64;
+    for x in x0..x1.min(width) {
+        sum += detail[y * width + x] as u64;
+    }
+    sum as f64 / (x1 - x0) as f64
+}
+
+fn extend_smooth_top(
+    luma: &[u8],
+    detail: &[u16],
+    width: usize,
+    _height: usize,
+    left: &mut usize,
+    top: &mut usize,
+    right: &mut usize,
+    bottom: &mut usize,
+    snapped: &mut bool,
+    weak: &mut Option<Edge>,
+) {
+    let interior = row_detail(detail, width, (*top + *bottom) / 2, *left, *right).max(1.0);
+    let width_px = (*right - *left) as u32;
+    let mut best: Option<(u64, usize)> = None;
+    for ratio in crate::ratio::RATIOS {
+        let new_height = (width_px as f64 / ratio.value()).round() as i32;
+        let new_top = *bottom as i32 - new_height;
+        if new_top < 2 || (new_top as usize) + 8 >= *top {
+            continue;
+        }
+        let new_top = new_top as usize;
+        let mut smooth = 0u32;
+        let mut total = 0u32;
+        for y in new_top..*top {
+            total += 1;
+            if row_detail(detail, width, y, *left, *right) < interior * 0.55 {
+                smooth += 1;
+            }
+        }
+        if total == 0 || smooth * 100 < total * 65 {
+            continue;
+        }
+        let mut step = 0u64;
+        for x in *left..*right {
+            step += step_y(luma, width, x, new_top) as u64;
+        }
+        let per_pixel = step / (*right - *left).max(1) as u64;
+        if per_pixel < 4 {
+            continue;
+        }
+        if best.map(|(s, _)| step > s).unwrap_or(true) {
+            best = Some((step, new_top));
+        }
+    }
+    if let Some((_, new_top)) = best {
+        *top = new_top;
+        *snapped = true;
+        *weak = Some(Edge::Top);
+    }
+}
+
+fn inset_blends(luma: &[u8], width: usize, height: usize, left: &mut usize, top: &mut usize, right: &mut usize, bottom: &mut usize) {
+    for _ in 0..2 {
+        if blend_column(luma, width, *left, *top, *bottom, true) && *right > *left + 20 {
+            *left += 1;
+        } else {
+            break;
+        }
+    }
+    for _ in 0..2 {
+        if blend_column(luma, width, *right, *top, *bottom, false) && *right > *left + 20 {
+            *right -= 1;
+        } else {
+            break;
+        }
+    }
+    for _ in 0..2 {
+        if blend_row(luma, width, height, *top, *left, *right, true) && *bottom > *top + 20 {
+            *top += 1;
+        } else {
+            break;
+        }
+    }
+    for _ in 0..1 {
+        if blend_row(luma, width, height, *bottom, *left, *right, false) && *bottom > *top + 20 {
+            *bottom -= 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn blend_column(luma: &[u8], width: usize, x: usize, y0: usize, y1: usize, outward_low: bool) -> bool {
+    let mut closer_out = 0u32;
+    let mut counted = 0u32;
+    let step = ((y1.saturating_sub(y0)) / 40).max(1);
+    let mut y = y0;
+    while y < y1 {
+        let inside_x = if outward_low { (x + 4).min(width - 1) } else { x.saturating_sub(4) };
+        let outside_x = if outward_low { x.saturating_sub(2) } else { (x + 2).min(width - 1) };
+        if outside_x == x || inside_x == x {
+            y += step;
+            continue;
+        }
+        let edge = luma[y * width + x] as i32;
+        let inside = luma[y * width + inside_x] as i32;
+        let outside = luma[y * width + outside_x] as i32;
+        let span = (inside - outside).abs();
+        if span >= 6 {
+            counted += 1;
+            if (edge - outside).abs() + 3 < (edge - inside).abs() {
+                closer_out += 1;
+            }
+        }
+        y += step;
+    }
+    counted >= 8 && closer_out * 2 > counted
+}
+
+fn blend_row(luma: &[u8], width: usize, height: usize, y: usize, x0: usize, x1: usize, outward_low: bool) -> bool {
+    if y == 0 || y + 1 >= height {
+        return false;
+    }
+    let mut closer_out = 0u32;
+    let mut counted = 0u32;
+    let step = ((x1.saturating_sub(x0)) / 40).max(1);
+    let mut x = x0;
+    while x < x1.min(width) {
+        let inside_y = if outward_low { (y + 4).min(height - 1) } else { y.saturating_sub(4) };
+        let outside_y = if outward_low { y.saturating_sub(2) } else { (y + 2).min(height - 1) };
+        if outside_y == y || inside_y == y {
+            x += step;
+            continue;
+        }
+        let edge = luma[y * width + x] as i32;
+        let inside = luma[inside_y * width + x] as i32;
+        let outside = luma[outside_y * width + x] as i32;
+        let span = (inside - outside).abs();
+        if span >= 6 {
+            counted += 1;
+            if (edge - outside).abs() + 3 < (edge - inside).abs() {
+                closer_out += 1;
+            }
+        }
+        x += step;
+    }
+    counted >= 8 && closer_out * 2 > counted
+}
+
+fn sharpness_ratio(detail: &[u16], width: usize, height: usize, rect: Rect) -> f64 {
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let x1 = rect.right() as usize;
+    let y1 = rect.bottom() as usize;
+    let mut inside = 0u64;
+    let mut inside_n = 0u64;
+    let step_y = ((y1 - y0) / 60).max(1);
+    let step_x = ((x1 - x0) / 60).max(1);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            inside += detail[y * width + x] as u64;
+            inside_n += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    // Sample the backdrop a few pixels away from the seam. The seam itself is a
+    // strong gradient and would make the surround look sharper than the photo.
+    let gap = 6usize;
+    let pad = 10usize;
+    let mut outside = 0u64;
+    let mut outside_n = 0u64;
+    let ry0 = y0.saturating_sub(gap + pad);
+    let rx0 = x0.saturating_sub(gap + pad);
+    let ry1 = (y1 + gap + pad).min(height);
+    let rx1 = (x1 + gap + pad).min(width);
+    y = ry0;
+    while y < ry1 {
+        let mut x = rx0;
+        while x < rx1 {
+            let near = y + gap >= y0 && y < y1 + gap && x + gap >= x0 && x < x1 + gap;
+            if !near {
+                outside += detail[y * width + x] as u64;
+                outside_n += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if inside_n == 0 || outside_n == 0 {
+        return 1.0;
+    }
+    (inside as f64 / inside_n as f64) / (outside as f64 / outside_n as f64)
+}
+
+fn confidence_of(
+    left_votes: u32,
+    right_votes: u32,
+    top_votes: u32,
+    bottom_votes: u32,
+    side_v: f64,
+    side_h: f64,
+    ratio_error: f64,
+    contrast: f64,
+    snapped: bool,
+) -> f64 {
+    let vertical = ((left_votes + right_votes) as f64 / (2.0 * side_v.max(1.0))).min(1.0);
+    let horizontal = ((top_votes + bottom_votes) as f64 / (2.0 * side_h.max(1.0))).min(1.0);
+    let ratio_q = if ratio_error <= 0.01 {
+        1.0
+    } else {
+        (1.0 - ratio_error * 6.0).max(0.0)
+    };
+    let contrast_q = ((contrast - 1.0) / 2.0).clamp(0.0, 1.0);
+    let mut score = 0.45 * (vertical + horizontal) / 2.0 + 0.3 * ratio_q + 0.25 * contrast_q;
+    if snapped {
+        score = (score * 0.9 + 0.1).min(1.0);
+    }
+    score.clamp(0.0, 1.0)
+}
+
+fn snap_weak_edge(rect: Rect, edge: Edge, image_w: u32, image_h: u32) -> Option<(Rect, AspectRatio, f64)> {
+    let limit = 24.max((rect.width.max(rect.height) as f64 * 0.06) as i32);
+    let mut best: Option<(i32, Rect, AspectRatio, f64)> = None;
+    for ratio in crate::ratio::RATIOS {
+        let candidate = place_edge(rect, edge, *ratio, image_w, image_h)?;
+        let distance = match edge {
+            Edge::Left => (rect.x as i32 - candidate.x as i32).abs(),
+            Edge::Right => (rect.right() as i32 - candidate.right() as i32).abs(),
+            Edge::Top => (rect.y as i32 - candidate.y as i32).abs(),
+            Edge::Bottom => (rect.bottom() as i32 - candidate.bottom() as i32).abs(),
+        };
+        if distance > limit {
+            continue;
+        }
+        let error = (candidate.width as f64 / candidate.height as f64 - ratio.value()).abs() / ratio.value();
+        if best.as_ref().map(|(d, _, _, _)| distance < *d).unwrap_or(true) {
+            best = Some((distance, candidate, *ratio, error));
+        }
+    }
+    best.map(|(_, rect, ratio, error)| (rect, ratio, error))
+}
+
+fn place_edge(rect: Rect, edge: Edge, ratio: AspectRatio, image_w: u32, image_h: u32) -> Option<Rect> {
+    let value = ratio.value();
+    let next = match edge {
+        Edge::Top | Edge::Bottom => {
+            let height = (rect.width as f64 / value).round() as i32;
+            if height < 16 {
+                return None;
+            }
+            if edge == Edge::Top {
+                let y = rect.bottom() as i32 - height;
+                if y < 1 {
+                    return None;
+                }
+                Rect { x: rect.x, y: y as u32, width: rect.width, height: height as u32 }
+            } else {
+                if rect.y as i32 + height >= image_h as i32 - 1 {
+                    return None;
+                }
+                Rect { x: rect.x, y: rect.y, width: rect.width, height: height as u32 }
+            }
+        }
+        Edge::Left | Edge::Right => {
+            let width = (rect.height as f64 * value).round() as i32;
+            if width < 16 {
+                return None;
+            }
+            if edge == Edge::Left {
+                let x = rect.right() as i32 - width;
+                if x < 1 {
+                    return None;
+                }
+                Rect { x: x as u32, y: rect.y, width: width as u32, height: rect.height }
+            } else {
+                if rect.x as i32 + width >= image_w as i32 - 1 {
+                    return None;
+                }
+                Rect { x: rect.x, y: rect.y, width: width as u32, height: rect.height }
+            }
+        }
+    };
+    next.contains_origin(image_w, image_h).then_some(next)
+}
+
+fn to_luma(rgb: &[u8]) -> Vec<u8> {
+    rgb.chunks_exact(3)
+        .map(|pixel| {
+            ((pixel[0] as u32 * 19595 + pixel[1] as u32 * 38470 + pixel[2] as u32 * 7471 + 32768) >> 16) as u8
+        })
+        .collect()
+}
+
+fn detail_map(luma: &[u8], width: usize, height: usize) -> Vec<u16> {
+    let mut detail = vec![0u16; width * height];
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let i = y * width + x;
+            let dx = luma[i + 1].abs_diff(luma[i - 1]) as u16;
+            let dy = luma[i + width].abs_diff(luma[i - width]) as u16;
+            detail[i] = dx + dy;
+        }
+    }
+    detail
+}
+
+fn downsample(luma: &[u8], width: usize, height: usize, scale: usize) -> (usize, usize, Vec<u8>) {
+    if scale <= 1 {
+        return (width, height, luma.to_vec());
+    }
+    let cw = width / scale;
+    let ch = height / scale;
+    let mut out = vec![0u8; cw * ch];
+    for y in 0..ch {
+        for x in 0..cw {
+            let mut sum = 0u32;
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    sum += luma[(y * scale + dy) * width + x * scale + dx] as u32;
+                }
+            }
+            out[y * cw + x] = (sum / (scale * scale) as u32) as u8;
+        }
+    }
+    (cw, ch, out)
+}

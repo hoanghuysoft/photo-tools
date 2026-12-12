@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["core", "jni"]
+
+# Size-first native library for the arm64 release APK.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

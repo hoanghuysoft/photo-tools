@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y nasm cmake unzip
+
+      - name: Android SDK
+        run: ./scripts/setup-android-sdk.sh
+
+      - name: Text-only tree
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          bad = []
+          for raw in files:
+              if not raw:
+                  continue
+              path = pathlib.Path(raw.decode())
+              if b"\0" in path.read_bytes():
+                  bad.append(str(path))
+          if bad:
+              print("binary files:", *bad, sep="\n")
+              sys.exit(1)
+          print(f"{len(files) - 1} text files")
+          PY
+
+      # Fixture JPEGs stay off the runner. Tests skip when PHOTO_TOOLS_FIXTURE* is unset.
+      # Do not download sample or test images.
+      - name: Unit tests
+        run: cargo test --workspace -- --test-threads=8
+
+      - name: Release APK
+        run: ./scripts/build-release-apk.sh
