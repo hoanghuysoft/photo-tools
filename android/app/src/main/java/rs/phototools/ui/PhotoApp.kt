@@ -88,13 +88,14 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
-internal enum class Screen { Library, Editor, History }
+internal enum class Screen { Dashboard, Library, Editor, History, Optimise }
 
 class PhotoModel : ViewModel() {
     var items by mutableStateOf(listOf<PhotoItem>())
         private set
     var history by mutableStateOf(listOf<HistoryEntry>())
-    internal var screen by mutableStateOf(Screen.Library)
+    internal var screen by mutableStateOf(Screen.Dashboard)
+    var historyFilter by mutableStateOf<String?>(null)
     var editorId by mutableStateOf<Long?>(null)
     var busy by mutableStateOf(false)
     var deleteOriginal by mutableStateOf(true)
@@ -250,9 +251,9 @@ fun PhotoApp(model: PhotoModel = viewModel()) {
         }
     }
 
-    BackHandler(enabled = model.screen != Screen.Library) {
+    BackHandler(enabled = model.screen != Screen.Dashboard) {
         model.editorId = null
-        model.screen = Screen.Library
+        model.screen = if (model.screen == Screen.Editor) Screen.Library else Screen.Dashboard
     }
 
     PhotoToolsTheme(dark = dark) {
@@ -263,17 +264,19 @@ fun PhotoApp(model: PhotoModel = viewModel()) {
                     title = {
                         Text(
                             when (model.screen) {
+                                Screen.Dashboard -> "Photo Tools"
                                 Screen.History -> "History"
-                                Screen.Editor -> editor?.name ?: "Photo Tools"
-                                Screen.Library -> "Photo Tools"
+                                Screen.Editor -> editor?.name ?: "Story Cutout"
+                                Screen.Library -> "Story Cutout"
+                                Screen.Optimise -> "Auto Optimise"
                             },
                         )
                     },
                     navigationIcon = {
-                        if (model.screen != Screen.Library) {
+                        if (model.screen != Screen.Dashboard) {
                             TextButton(onClick = {
                                 model.editorId = null
-                                model.screen = Screen.Library
+                                model.screen = if (model.screen == Screen.Editor) Screen.Library else Screen.Dashboard
                             }) { Text("Back") }
                         }
                     },
@@ -281,8 +284,19 @@ fun PhotoApp(model: PhotoModel = viewModel()) {
                         TextButton(onClick = { dark = !dark }) {
                             Text(if (dark) "Light" else "Dark")
                         }
+                        if (model.screen == Screen.Dashboard) {
+                            TextButton(onClick = {
+                                model.historyFilter = null
+                                model.screen = Screen.History
+                            }) { Text("History") }
+                        }
+                        if (model.screen == Screen.Library || model.screen == Screen.Optimise) {
+                            TextButton(onClick = {
+                                model.historyFilter = if (model.screen == Screen.Optimise) "Auto Optimise" else "Story Cutout"
+                                model.screen = Screen.History
+                            }) { Text("History") }
+                        }
                         if (model.screen == Screen.Library) {
-                            TextButton(onClick = { model.screen = Screen.History }) { Text("History") }
                             TextButton(onClick = {
                                 picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
                             }) { Text("Add") }
@@ -297,6 +311,16 @@ fun PhotoApp(model: PhotoModel = viewModel()) {
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (model.screen) {
+                        Screen.Dashboard -> ToolDashboard(onOpen = { model.screen = it })
+                        Screen.Optimise -> OptimiseScreen(
+                            deleteOriginal = model.deleteOriginal,
+                            onDeleteOriginal = { enabled ->
+                                model.deleteOriginal = enabled
+                                prefs.edit().putBoolean("delete_original", enabled).apply()
+                            },
+                            historyStore = historyStore,
+                            onSaved = { targets -> requestOriginalDeleteAsking(targets) },
+                        )
                         Screen.Library -> Library(
                             items = model.items,
                             busy = model.busy,
@@ -357,7 +381,7 @@ fun PhotoApp(model: PhotoModel = viewModel()) {
                             }
                         }
                         Screen.History -> HistoryScreen(
-                            entries = model.history,
+                            entries = model.history.filter { model.historyFilter == null || it.tool == model.historyFilter },
                             selected = model.selectedHistory,
                             onToggle = { id ->
                                 model.selectedHistory = if (id in model.selectedHistory) {
@@ -604,7 +628,7 @@ private fun HistoryScreen(
 ) {
     if (entries.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("No saved crops yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Nothing saved yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
     }
@@ -620,6 +644,8 @@ private fun HistoryScreen(
                         Text(entry.fileName, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             buildString {
+                                append(entry.tool)
+                                append(" · ")
                                 append(entry.mode)
                                 append(" · ")
                                 append(entry.bytes / 1024)

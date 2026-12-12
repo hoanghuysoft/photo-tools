@@ -1,7 +1,7 @@
 //! Re-encode a cropped RGB image with the source JPEG's quantization tables,
 //! chroma subsampling, and APP segments (EXIF, ICC).
 
-use turbojpeg::Subsamp;
+use crate::image::sampling_factors;
 
 use crate::image::RgbImage;
 use crate::jpeg::{app_segments, quant_tables};
@@ -118,9 +118,7 @@ impl BitWriter {
 }
 
 pub(crate) fn encode_matching_jpeg(source: &[u8], image: &RgbImage) -> Result<Vec<u8>, Error> {
-    let mut decompressor = turbojpeg::Decompressor::new()?;
-    let header = decompressor.read_header(source)?;
-    let (h_samp, v_samp) = sampling(header.subsamp)?;
+    let (h_samp, v_samp) = sampling_factors(source)?;
     let (luma_q, chroma_q) = load_quant_tables(source)?;
     let width = image.width as usize;
     let height = image.height as usize;
@@ -187,15 +185,6 @@ pub(crate) fn encode_matching_jpeg(source: &[u8], image: &RgbImage) -> Result<Ve
     out.extend_from_slice(&scan);
     out.extend_from_slice(&[0xff, 0xd9]);
     Ok(out)
-}
-
-fn sampling(subsamp: Subsamp) -> Result<(usize, usize), Error> {
-    match subsamp {
-        Subsamp::Sub2x2 => Ok((2, 2)),
-        Subsamp::Sub2x1 => Ok((2, 1)),
-        Subsamp::Sub1x2 => Ok((1, 2)),
-        Subsamp::None | Subsamp::Gray | Subsamp::Sub4x1 | Subsamp::Unknown | _ => Ok((1, 1)),
-    }
 }
 
 fn load_quant_tables(source: &[u8]) -> Result<([u8; 64], [u8; 64]), Error> {

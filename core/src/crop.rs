@@ -1,13 +1,14 @@
 //! Crop plans and the three export modes.
 //!
-//! Lossless mode is a libjpeg-turbo coefficient crop (`TJXOPT_CROP` via
-//! `turbojpeg::Transform`). The top-left corner has to sit on the MCU grid, so
-//! x and y are rounded down. The right and bottom edges stay where the caller
-//! put them. Markers (EXIF, ICC, the rest of the APPn segments) are copied.
+//! Lossless mode is a coefficient crop (`TJXOPT_CROP` via MozJPEG's turbojpeg
+//! API, the same transform libjpeg-turbo provides). The top-left corner has to
+//! sit on the MCU grid, so x and y are rounded down. The right and bottom
+//! edges stay where the caller put them. Markers (EXIF, ICC, the rest of the
+//! APPn segments) are copied.
 
-use turbojpeg::{Transform, TransformCrop, Transformer};
+use std::os::raw::{c_char, c_int, c_ulong, c_void};
 
-use crate::image::{decode_rgb, RgbImage};
+use crate::image::{decode_rgb, sampling_factors, RgbImage};
 use crate::jpeg_encode::encode_matching_jpeg;
 use crate::{err, Error, Rect};
 
@@ -43,18 +44,16 @@ pub struct CropPlan {
 }
 
 pub fn geometry(jpeg: &[u8]) -> Result<JpegGeometry, Error> {
-    let mut decompressor = turbojpeg::Decompressor::new()?;
-    let header = decompressor.read_header(jpeg)?;
-    let mcu_width = header.subsamp.mcu_width();
-    let mcu_height = header.subsamp.mcu_height();
-    if mcu_width == 0 || mcu_height == 0 {
+    let decompressor = mozjpeg::Decompress::new_mem(jpeg).map_err(|error| err(error.to_string()))?;
+    let (h_samp, v_samp) = sampling_factors(jpeg)?;
+    if h_samp == 0 || v_samp == 0 {
         return Err(err("JPEG subsampling has no MCU size"));
     }
     Ok(JpegGeometry {
-        width: header.width as u32,
-        height: header.height as u32,
-        mcu_width: mcu_width as u32,
-        mcu_height: mcu_height as u32,
+        width: decompressor.width() as u32,
+        height: decompressor.height() as u32,
+        mcu_width: (8 * h_samp) as u32,
+        mcu_height: (8 * v_samp) as u32,
     })
 }
 
@@ -124,17 +123,88 @@ pub fn export(jpeg: &[u8], requested: Rect, mode: ExportMode) -> Result<Vec<u8>,
 }
 
 fn lossless_crop(jpeg: &[u8], used: Rect) -> Result<Vec<u8>, Error> {
-    let mut transform = Transform::default();
-    // copy_none defaults to false, which keeps APPn markers (EXIF, ICC, …).
-    transform.copy_none = false;
-    transform.crop = Some(TransformCrop {
-        x: used.x as usize,
-        y: used.y as usize,
-        width: Some(used.width as usize),
-        height: Some(used.height as usize),
-    });
-    let mut transformer = Transformer::new()?;
-    Ok(transformer.transform_to_vec(&transform, jpeg)?)
+    // TJXOPT_CROP, and not TJXOPT_COPYNONE, so EXIF and ICC stay.
+    lossless_crop_mozjpeg(jpeg, used.x as c_int, used.y as c_int, used.width as c_int, used.height as c_int)
+}
+
+const TJXOPT_CROP: c_int = 4;
+
+#[repr(C)]
+struct TjRegion {
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+}
+
+#[repr(C)]
+struct TjTransform {
+    r: TjRegion,
+    op: c_int,
+    options: c_int,
+    data: *mut c_void,
+    custom_filter: *mut c_void,
+}
+
+unsafe extern "C" {
+    fn tjInitTransform() -> *mut c_void;
+    fn tjDestroy(handle: *mut c_void) -> c_int;
+    fn tjFree(buffer: *mut u8);
+    fn tjGetErrorStr2(handle: *mut c_void) -> *const c_char;
+    fn tjTransform(
+        handle: *mut c_void,
+        jpeg_buf: *const u8,
+        jpeg_size: c_ulong,
+        n: c_int,
+        dst_bufs: *mut *mut u8,
+        dst_sizes: *mut c_ulong,
+        transforms: *mut TjTransform,
+        flags: c_int,
+    ) -> c_int;
+}
+
+fn lossless_crop_mozjpeg(jpeg: &[u8], x: c_int, y: c_int, w: c_int, h: c_int) -> Result<Vec<u8>, Error> {
+    unsafe {
+        let handle = tjInitTransform();
+        if handle.is_null() {
+            return Err(err("MozJPEG could not start a lossless transform"));
+        }
+        let mut dst: *mut u8 = std::ptr::null_mut();
+        let mut dst_size: c_ulong = 0;
+        let mut transform = TjTransform {
+            r: TjRegion { x, y, w, h },
+            op: 0,
+            options: TJXOPT_CROP,
+            data: std::ptr::null_mut(),
+            custom_filter: std::ptr::null_mut(),
+        };
+        let status = tjTransform(
+            handle,
+            jpeg.as_ptr(),
+            jpeg.len() as c_ulong,
+            1,
+            &mut dst,
+            &mut dst_size,
+            &mut transform,
+            0,
+        );
+        if status != 0 {
+            let message = c_string(tjGetErrorStr2(handle));
+            tjDestroy(handle);
+            return Err(err(message));
+        }
+        let cropped = std::slice::from_raw_parts(dst, dst_size as usize).to_vec();
+        tjFree(dst);
+        tjDestroy(handle);
+        Ok(cropped)
+    }
+}
+
+unsafe fn c_string(text: *const c_char) -> String {
+    if text.is_null() {
+        return "lossless crop failed".into();
+    }
+    std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned()
 }
 
 fn crop_rgb(image: &RgbImage, rect: Rect) -> Result<RgbImage, Error> {

@@ -9,12 +9,18 @@ mod detect;
 mod image;
 mod jpeg;
 mod jpeg_encode;
+mod optimise;
 mod ratio;
 
 pub use crop::{export, geometry, plan_crop, CropPlan, ExportMode, JpegGeometry};
 pub use detect::{border_is_clean, detect_jpeg, detect_rgb, is_low_confidence, Detection, Edge, LOW_CONFIDENCE};
-pub use image::{decode_rgb, RgbImage};
+pub use image::{decode_rgb, decode_rgb_fast, RgbImage};
 pub use jpeg::{app_segments, huffman_tables, quant_tables};
+pub use optimise::{
+    apply_orientation, choose_output, compare_ssim, optimise_image, optimise_image_reporting, parse_request,
+    search_quality, ssim, with_avif_hook, Candidate, Fidelity, OptimiseRequest, OptimiseResult, OutputFormat,
+    Probe,
+};
 pub use ratio::{closest_ratio, AspectRatio, RATIOS};
 
 /// Failure from decoding, planning, or encoding. The message is safe to show in the UI.

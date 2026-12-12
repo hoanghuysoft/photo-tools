@@ -6,13 +6,22 @@ publish = false
 description = "Find the sharp photo inside a story frame and crop the JPEG without re-encoding."
 license = "MIT OR Apache-2.0"
 
+[features]
+default = ["avif-native-decode"]
+# Host tests decode AVIF with libaom. The Android library leaves this off and
+# asks BitmapFactory instead, so the APK does not carry a second AV1 decoder.
+avif-native-decode = ["dep:avif-decode"]
+
 [dependencies]
+avif-decode = { version = "=1.0.0", optional = true, default-features = false }
+image-webp = "0.2"
+mozjpeg = "=0.10.13"
+mozjpeg-sys = { version = "=2.2.3", features = ["turbojpeg_api"] }
 png = "0.17"
-turbojpeg = "1.5"
+ravif = { version = "=0.11.12", default-features = false, features = ["asm", "threading"] }
 
 [dev-dependencies]
 png = "0.17"
-turbojpeg = "1.5"
 
 [[bin]]
 name = "crop-fixture"

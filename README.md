@@ -77,7 +77,7 @@ Portrait and landscape rectangles use the same path; the ratio list contains bot
 
 ## How the lossless crop works
 
-Libjpeg-turbo's lossless transform (`tjTransform` with `TJXOPT_CROP`, via the `turbojpeg` crate) copies DCT blocks. It does not run the pixels through the IDCT and a new DCT, so the kept coefficients and quantization tables stay as they were. Extra markers are copied (`copy_none` is off), which keeps EXIF (APP1) and ICC (APP2). A progressive source is written back as a baseline JPEG, which re-packs the Huffman tables; the blocks themselves are still the originals.
+MozJPEG's lossless transform (`tjTransform` with `TJXOPT_CROP`; MozJPEG is the libjpeg-turbo fork linked for the whole app) copies DCT blocks. It does not run the pixels through the IDCT and a new DCT, so the kept coefficients and quantization tables stay as they were. Extra markers are copied (`copy_none` is off), which keeps EXIF (APP1) and ICC (APP2). A progressive source is written back as a baseline JPEG, which re-packs the Huffman tables; the blocks themselves are still the originals.
 
 The transform can only start on the MCU grid. That grid is 8×8 for 4:4:4 and grayscale, and usually **16×16 for 4:2:0** (16×8 for 4:2:2). Lossless mode rounds x and y **down** to that grid. The right and bottom edges stay on the pixels you chose, so the file can include a strip of backdrop at most one MCU minus one pixel (15 px on a 16-pixel grid) along the top and the left. The editor says so, and in lossless mode the left and top handles snap to the grid.
 
@@ -87,6 +87,16 @@ The default export decodes and crops to the exact rectangle:
 - **Exact PNG** writes the cropped RGB.
 
 Lossless is selected automatically only when the detected top-left already sits on the MCU grid, so it is both lossless and exact. Otherwise the editor starts on Exact JPEG and, if you switch to Lossless, shows how many backdrop pixels the grid would add. A mode you pick is remembered and used for later photos and for batch save. Until you pick one, each new photo still follows that default.
+
+## Auto Optimise
+
+The home screen is a list of tools. Story Cutout is the cropper above. Auto Optimise follows the behaviour of [iHateFiles Auto Optimise](https://ihatefiles.com/tools/auto-optimise), reimplemented here rather than copied.
+
+That page accepts the image types its converter can decode. Its own defaults are fidelity **Visually identical** (SSIM at least **0.995**) and output **JPEG**. Two looser bars are **0.985** (very close) and **0.97** (smaller still). The output format can be JPEG, WebP, or AVIF. It does not resize, and it does not have a metadata switch: a new encode simply does not carry the old tags. A separate tool on that site strips metadata without re-encoding.
+
+The search encodes quality **96** first. If that already scores under the bar, it stops and says the format cannot get there (fine text pushed into JPEG is the usual case). Otherwise it binary-searches qualities from 20 to 96, about six further attempts, and keeps the lowest quality that still clears the bar. SSIM is the mean of non-overlapping 8×8 windows on a grayscale copy scaled to 480 px wide, with the usual stabilisers `(0.01×255)²` and `(0.03×255)²`. A function on that site also runs the same search for JPEG, WebP, and AVIF and keeps the smallest file that cleared the bar. Auto mode here does the same three.
+
+JPEG output uses MozJPEG (trellis quantization and optimized scans), which is smaller at the same SSIM than libjpeg-turbo's compressor. MozJPEG is a libjpeg-turbo fork and includes `tjTransform`, so the whole app, including Story Cutout's lossless crop, links that one JPEG library instead of both. WebP uses the pure-Rust `image-webp` encoder. AVIF uses rav1e through `ravif` at speed 6, with one thread per core. Speed 6 is the middle of rav1e's 1–10 range. libaom at a similar speed is slower for stills and would also pull in a large decoder, so rav1e is the better quality-per-time choice on arm64. The search can be cancelled between encodes. AVIF files are scored with Android's bitmap decoder (built in since Android 12). If every attempt is at least as large as the input, the original bytes are returned and the screen says so. EXIF orientation is applied to the pixels. Stripping the other metadata is on by default, matching a fresh encode, and can be turned off for JPEG so the source APP segments are copied back (the orientation tag is omitted when the pixels were rotated).
 
 ## App
 

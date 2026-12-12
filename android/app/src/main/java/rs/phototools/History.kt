@@ -17,6 +17,7 @@ data class HistoryEntry(
     val mode: String,
     val thumbFile: String,
     val originalDeleted: Boolean = false,
+    val tool: String = "Story Cutout",
 )
 
 class HistoryStore(context: Context) {
@@ -38,17 +39,34 @@ class HistoryStore(context: Context) {
                 mode = objectJson.getString("mode"),
                 thumbFile = objectJson.getString("thumbFile"),
                 originalDeleted = objectJson.optBoolean("originalDeleted"),
+                tool = objectJson.optString("tool").ifBlank { "Story Cutout" },
             )
         }
     }
 
-    fun add(fileName: String, uri: Uri, bytes: Long, mode: String, preview: Bitmap): HistoryEntry {
+    fun add(
+        fileName: String,
+        uri: Uri,
+        bytes: Long,
+        mode: String,
+        preview: Bitmap,
+        tool: String = "Story Cutout",
+    ): HistoryEntry {
         val id = UUID.randomUUID().toString()
         val thumb = File(thumbs, "$id.jpg")
         val scaled = Bitmap.createScaledBitmap(preview, 160, (160f * preview.height / preview.width).toInt().coerceAtLeast(1), true)
         thumb.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 80, it) }
         if (scaled !== preview) scaled.recycle()
-        val entry = HistoryEntry(id, fileName, uri.toString(), System.currentTimeMillis(), bytes, mode, thumb.absolutePath)
+        val entry = HistoryEntry(
+            id,
+            fileName,
+            uri.toString(),
+            System.currentTimeMillis(),
+            bytes,
+            mode,
+            thumb.absolutePath,
+            tool = tool,
+        )
         save(load() + entry)
         return entry
     }
@@ -81,7 +99,8 @@ class HistoryStore(context: Context) {
                     .put("bytes", entry.bytes)
                     .put("mode", entry.mode)
                     .put("thumbFile", entry.thumbFile)
-                    .put("originalDeleted", entry.originalDeleted),
+                    .put("originalDeleted", entry.originalDeleted)
+                    .put("tool", entry.tool),
             )
         }
         index.writeText(array.toString())

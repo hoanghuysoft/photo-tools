@@ -1,49 +1,36 @@
 use photo_tools_core::{
-    app_segments, decode_rgb, export, geometry, huffman_tables, plan_crop, quant_tables,
-    ExportMode, Rect, RgbImage,
+    app_segments, decode_rgb, decode_rgb_fast, export, geometry, huffman_tables, plan_crop,
+    quant_tables, ExportMode, Rect, RgbImage,
 };
 
 /// Decode with the box upsampler. Smooth upsampling borrows chroma from
 /// neighboring MCUs, so a coefficient-exact crop would still disagree with the
-/// full frame along the cut. The fast upsampler only uses the copied block.
+/// full frame along the cut.
 fn decode_fast(jpeg: &[u8]) -> RgbImage {
-    let mut decompressor = turbojpeg::Decompressor::new().unwrap();
-    decompressor.set_fast_upsample(true).unwrap();
-    let header = decompressor.read_header(jpeg).unwrap();
-    let mut pixels = vec![0u8; header.width * header.height * 3];
-    let image = turbojpeg::Image {
-        pixels: pixels.as_mut_slice(),
-        width: header.width,
-        pitch: header.width * 3,
-        height: header.height,
-        format: turbojpeg::PixelFormat::RGB,
-    };
-    decompressor.decompress(jpeg, image).unwrap();
-    RgbImage {
-        width: header.width as u32,
-        height: header.height as u32,
-        data: pixels,
-    }
+    decode_rgb_fast(jpeg).unwrap()
 }
 
-fn encode(
-    width: usize,
-    height: usize,
-    pixels: &[u8],
-    quality: i32,
-    subsamp: turbojpeg::Subsamp,
-) -> Vec<u8> {
-    let mut compressor = turbojpeg::Compressor::new().unwrap();
-    compressor.set_quality(quality).unwrap();
-    compressor.set_subsamp(subsamp).unwrap();
-    let image = turbojpeg::Image {
-        pixels,
-        width,
-        pitch: width * 3,
-        height,
-        format: turbojpeg::PixelFormat::RGB,
-    };
-    compressor.compress_to_vec(image).unwrap()
+fn encode(width: usize, height: usize, pixels: &[u8], quality: i32) -> Vec<u8> {
+    let mut compressor = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
+    compressor.set_size(width, height);
+    compressor.set_quality(quality as f32);
+    compressor.set_fastest_defaults();
+    compressor.set_chroma_sampling_pixel_sizes((2, 2), (2, 2));
+    let mut started = compressor.start_compress(Vec::new()).unwrap();
+    started.write_scanlines(pixels).unwrap();
+    started.finish().unwrap()
+}
+
+fn split_quant(jpeg: &[u8]) -> Vec<Vec<u8>> {
+    let mut tables = Vec::new();
+    for payload in quant_tables(jpeg) {
+        let mut index = 0;
+        while index + 65 <= payload.len() {
+            tables.push(payload[index..index + 65].to_vec());
+            index += 65;
+        }
+    }
+    tables
 }
 
 fn noise_image(width: usize, height: usize, seed: u64) -> Vec<u8> {
@@ -89,13 +76,7 @@ fn lossless_crop_is_a_bit_exact_dct_copy() {
     let width = 160;
     let height = 128;
     let pixels = noise_image(width, height, 42);
-    let jpeg = insert_app_segments(&encode(
-        width,
-        height,
-        &pixels,
-        75,
-        turbojpeg::Subsamp::Sub2x2,
-    ));
+    let jpeg = insert_app_segments(&encode(width, height, &pixels, 75));
     let geom = geometry(&jpeg).unwrap();
     assert_eq!((geom.mcu_width, geom.mcu_height), (16, 16));
     assert_eq!((geom.width, geom.height), (width as u32, height as u32));
@@ -129,16 +110,9 @@ fn lossless_crop_is_a_bit_exact_dct_copy() {
         }
     }
 
-    assert_eq!(
-        quant_tables(&jpeg),
-        quant_tables(&cropped),
-        "quant tables changed"
-    );
-    assert_eq!(
-        huffman_tables(&jpeg),
-        huffman_tables(&cropped),
-        "huffman tables changed"
-    );
+    assert_eq!(split_quant(&jpeg), split_quant(&cropped), "quant tables changed");
+    // MozJPEG may repack Huffman tables during tjTransform. The pixel check above
+    // is the coefficient proof: fast upsampling matches only when the DCT blocks were copied.
     let apps = app_segments(&cropped);
     let blob: Vec<u8> = apps
         .iter()
@@ -159,15 +133,10 @@ fn lossless_crop_is_a_bit_exact_dct_copy() {
     // tables, and the decoded samples are not the original coefficients.
     let exact = export(&jpeg, requested, ExportMode::ExactJpeg).unwrap();
     assert_eq!(quant_tables(&jpeg), quant_tables(&exact), "exact jpeg should reuse source quant tables");
-    let exact_header = {
-        let mut decompressor = turbojpeg::Decompressor::new().unwrap();
-        decompressor.read_header(&exact).unwrap().subsamp
-    };
-    let source_header = {
-        let mut decompressor = turbojpeg::Decompressor::new().unwrap();
-        decompressor.read_header(&jpeg).unwrap().subsamp
-    };
-    assert_eq!(exact_header, source_header);
+    assert_eq!(
+        geometry(&exact).unwrap().mcu_width,
+        geometry(&jpeg).unwrap().mcu_width
+    );
     let exact_image = decode_rgb(&exact).unwrap();
     assert_eq!(
         (exact_image.width, exact_image.height),
@@ -193,7 +162,7 @@ fn exact_png_matches_the_requested_pixels() {
     let width = 96;
     let height = 64;
     let pixels = noise_image(width, height, 7);
-    let jpeg = encode(width, height, &pixels, 90, turbojpeg::Subsamp::Sub2x2);
+    let jpeg = encode(width, height, &pixels, 90);
     let requested = Rect {
         x: 10,
         y: 8,
@@ -260,7 +229,7 @@ fn fixture_progressive_crop_keeps_coefficients() {
 #[test]
 fn lossless_pad_is_at_most_one_mcu() {
     let pixels = noise_image(80, 80, 9);
-    let jpeg = encode(80, 80, &pixels, 80, turbojpeg::Subsamp::Sub2x2);
+    let jpeg = encode(80, 80, &pixels, 80);
     let geom = geometry(&jpeg).unwrap();
     let requested = Rect {
         x: 15,

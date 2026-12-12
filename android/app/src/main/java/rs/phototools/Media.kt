@@ -16,12 +16,18 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
 
-fun saveToPictures(context: Context, displayName: String, mime: String, bytes: ByteArray): Uri {
+fun saveToPictures(
+    context: Context,
+    displayName: String,
+    mime: String,
+    bytes: ByteArray,
+    relativePath: String = "Pictures/PhotoTools",
+): Uri {
     val resolver = context.contentResolver
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
         put(MediaStore.Images.Media.MIME_TYPE, mime)
-        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PhotoTools")
+        put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
         put(MediaStore.Images.Media.IS_PENDING, 1)
     }
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)

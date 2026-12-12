@@ -12,4 +12,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 jni = "0.21"
-photo-tools-core = { path = "../core" }
+photo-tools-core = { path = "../core", default-features = false }
