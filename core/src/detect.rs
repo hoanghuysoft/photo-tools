@@ -1151,9 +1151,10 @@ fn detect_oriented(luma: &[u8], detail: &[u16], width: usize, height: usize) -> 
         let Some(coarse_oriented) = find_rect_in_rotated(&coarse, cw, ch, width, height, scale, angle_deg) else {
             continue;
         };
-        let Some((mut oriented, cover, inlier_weights)) = refine_oriented_full_res(luma, width, height, coarse_oriented) else {
+        let Some((mut oriented, mut cover, mut inlier_weights)) = refine_oriented_full_res(luma, width, height, coarse_oriented) else {
             continue;
         };
+        expand_to_outer_edge(luma, width, height, &mut oriented, &mut cover, &mut inlier_weights);
         if oriented.width < 32.0 || oriented.height < 32.0 {
             continue;
         }
@@ -1700,7 +1701,8 @@ fn refine_oriented_full_res(
 ) -> Option<(OrientedRect, [f64; 4], [f64; 4])> {
     let mut last_cover = [0.0f64; 4];
     let mut last_weights = [0.0f64; 4];
-    let searches = [14.0f64, 7.0, 4.0];
+    let unit = (width.max(height) as f64 / 600.0).clamp(1.0, 4.0);
+    let searches = [unit * 14.0, unit * 7.0, (unit * 2.5).max(4.0)];
 
     for (iter, &search) in searches.iter().enumerate() {
         let sides = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
@@ -1762,6 +1764,220 @@ fn refine_oriented_full_res(
     Some((oriented, last_cover, last_weights))
 }
 
+/// If a refined edge accidentally locked onto a strong internal line (e.g. a door frame
+/// or horizon parallel to the real border), push it outward to the outermost full-length
+/// edge that has quiet blurred backdrop beyond it.
+fn expand_to_outer_edge(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    oriented: &mut OrientedRect,
+    cover: &mut [f64; 4],
+    inlier_weights: &mut [f64; 4],
+) {
+    let sides = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+    let unit = (width.max(height) as f64 / 600.0).clamp(1.0, 4.0);
+    let mut expanded_any = false;
+
+    for (idx, &side) in sides.iter().enumerate() {
+        let side_len = match side {
+            Edge::Left | Edge::Right => oriented.height,
+            Edge::Top | Edge::Bottom => oriented.width,
+        };
+        let max_expand = (side_len * 0.10).clamp(24.0, 140.0);
+        let rad = oriented.angle_deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        let (span, half_perp, is_vert, inward_pos) = match side {
+            Edge::Left => (oriented.height, oriented.width * 0.5, true, true),
+            Edge::Right => (oriented.height, oriented.width * 0.5, true, false),
+            Edge::Top => (oriented.width, oriented.height * 0.5, false, true),
+            Edge::Bottom => (oriented.width, oriented.height * 0.5, false, false),
+        };
+        let sample_at = |t: f64, d: f64| -> Option<f64> {
+            let (lx, ly) = if is_vert {
+                if inward_pos { (-half_perp + d, t) } else { (half_perp - d, t) }
+            } else if inward_pos {
+                (t, -half_perp + d)
+            } else {
+                (t, half_perp - d)
+            };
+            let sx = oriented.cx + lx * c - ly * s;
+            let sy = oriented.cy + lx * s + ly * c;
+            if sx < 1.0 || sy < 1.0 || sx > width as f64 - 2.0 || sy > height as f64 - 2.0 {
+                return None;
+            }
+            Some(sample_luma_bilinear(luma, width, height, sx, sy))
+        };
+
+        let n_samples = 80usize;
+        let t_max = span * 0.44;
+        let max_d = max_expand.round() as i32;
+        let mut best_outer: Option<(f64, f64)> = None; // (d, hit_frac)
+
+        for di in (4..=max_d).rev() {
+            let d = -(di as f64);
+            let mut hits = 0u32;
+            let mut total = 0u32;
+            for i in 0..n_samples {
+                let t = -t_max + (i as f64 / (n_samples - 1) as f64) * 2.0 * t_max;
+                let (Some(lp), Some(lm)) = (sample_at(t, d + 1.0), sample_at(t, d - 1.0)) else {
+                    continue;
+                };
+                total += 1;
+                let g = (lp - lm).abs() * 0.5;
+                if g < 4.5 {
+                    continue;
+                }
+                let mut q_out = 0.0f64;
+                let mut q_ok = true;
+                for od in [3.5f64, 5.5, 7.5] {
+                    if let (Some(a), Some(b)) = (sample_at(t, d - od), sample_at(t, d - od - 1.5)) {
+                        q_out = q_out.max((a - b).abs());
+                    } else {
+                        q_ok = false;
+                    }
+                }
+                if q_ok && (q_out <= 5.0 || q_out <= g * 0.55) {
+                    hits += 1;
+                }
+            }
+            if total >= 24 {
+                let frac = hits as f64 / total as f64;
+                if frac >= 0.45 || (frac >= 0.35 && frac > cover[idx] + 0.10) {
+                    best_outer = Some((d, frac));
+                    break; // Iterating outermost-first finds the true outer boundary.
+                }
+            }
+        }
+
+        let Some((outer_d, _)) = best_outer else {
+            continue;
+        };
+
+        // Shift this side out to `outer_d` temporarily and fit it tightly at full res.
+        let mut shifted = *oriented;
+        let shift = -outer_d;
+        let (dcx, dcy) = match side {
+            Edge::Left => (-shift * 0.5, 0.0),
+            Edge::Right => (shift * 0.5, 0.0),
+            Edge::Top => (0.0, -shift * 0.5),
+            Edge::Bottom => (0.0, shift * 0.5),
+        };
+        let (ncx, ncy) = shifted.local_to_source(dcx, dcy);
+        shifted.cx = ncx;
+        shifted.cy = ncy;
+        match side {
+            Edge::Left | Edge::Right => shifted.width += shift,
+            Edge::Top | Edge::Bottom => shifted.height += shift,
+        }
+
+        let corners = shifted.corners();
+        if corners.iter().any(|&(x, y)| {
+            x < -8.0 || y < -8.0 || x > width as f64 - 1.0 + 8.0 || y > height as f64 - 1.0 + 8.0
+        }) {
+            continue;
+        }
+
+        let Some(fit) = fit_edge_line(luma, width, height, shifted, side, (unit * 4.0).clamp(5.0, 10.0)) else {
+            continue;
+        };
+        if fit.cover >= 0.45 || (fit.cover >= 0.35 && fit.cover >= cover[idx] + 0.10) {
+            let b = fit.intercept;
+            let (mut lx0, mut lx1, mut ly0, mut ly1) = (
+                -shifted.width * 0.5,
+                shifted.width * 0.5,
+                -shifted.height * 0.5,
+                shifted.height * 0.5,
+            );
+            match side {
+                Edge::Left => lx0 += b,
+                Edge::Right => lx1 -= b,
+                Edge::Top => ly0 += b,
+                Edge::Bottom => ly1 -= b,
+            }
+            if lx1 - lx0 >= 32.0 && ly1 - ly0 >= 32.0 {
+                let (fcx, fcy) = shifted.local_to_source((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5);
+                oriented.cx = fcx;
+                oriented.cy = fcy;
+                oriented.width = lx1 - lx0;
+                oriented.height = ly1 - ly0;
+                cover[idx] = fit.cover;
+                inlier_weights[idx] = fit.weight;
+                expanded_any = true;
+                if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
+                    eprintln!(
+                        "oriented expand side={:?} by {:.1}px cover={:.2}",
+                        side,
+                        shift - b,
+                        fit.cover
+                    );
+                }
+            }
+        }
+    }
+
+    if expanded_any {
+        if let Some((refined, rc, rw)) = refine_oriented_one_pass(luma, width, height, *oriented, (unit * 2.5).clamp(4.0, 8.0)) {
+            *oriented = refined;
+            *cover = rc;
+            *inlier_weights = rw;
+        }
+    }
+}
+
+fn refine_oriented_one_pass(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    mut oriented: OrientedRect,
+    search: f64,
+) -> Option<(OrientedRect, [f64; 4], [f64; 4])> {
+    let sides = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+    let mut fits = [None; 4];
+    let mut cover = [0.0f64; 4];
+    let mut weights = [0.0f64; 4];
+    let mut delta_angle_num = 0.0f64;
+    let mut delta_angle_den = 0.0f64;
+    for (idx, &side) in sides.iter().enumerate() {
+        if let Some(fit) = fit_edge_line(luma, width, height, oriented, side, search) {
+            let da = match side {
+                Edge::Left => -fit.slope.atan(),
+                Edge::Right => fit.slope.atan(),
+                Edge::Top => fit.slope.atan(),
+                Edge::Bottom => -fit.slope.atan(),
+            };
+            if fit.cover >= 0.20 {
+                delta_angle_num += da * fit.weight;
+                delta_angle_den += fit.weight;
+            }
+            cover[idx] = fit.cover;
+            weights[idx] = fit.weight;
+            fits[idx] = Some(fit);
+        }
+    }
+    let b_left = fits[0].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+    let b_right = fits[1].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+    let b_top = fits[2].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+    let b_bottom = fits[3].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+    let lx_min = -oriented.width * 0.5 + b_left;
+    let lx_max = oriented.width * 0.5 - b_right;
+    let ly_min = -oriented.height * 0.5 + b_top;
+    let ly_max = oriented.height * 0.5 - b_bottom;
+    if lx_max - lx_min < 32.0 || ly_max - ly_min < 32.0 {
+        return None;
+    }
+    let (ncx, ncy) = oriented.local_to_source((lx_min + lx_max) * 0.5, (ly_min + ly_max) * 0.5);
+    oriented.cx = ncx;
+    oriented.cy = ncy;
+    oriented.width = lx_max - lx_min;
+    oriented.height = ly_max - ly_min;
+    if delta_angle_den > 0.0 {
+        let step_deg = (delta_angle_num / delta_angle_den).to_degrees().clamp(-1.5, 1.5);
+        oriented.angle_deg = (oriented.angle_deg + step_deg * 0.85).clamp(-45.0, 45.0);
+    }
+    Some((oriented, cover, weights))
+}
+
 #[derive(Clone, Copy)]
 struct LineFit {
     slope: f64,
@@ -1811,7 +2027,8 @@ fn fit_edge_line(
 
     let n_samples = 120usize;
     let t_max = span * 0.44;
-    let step = 0.5f64;
+    let step = if search > 16.0 { 1.0f64 } else { 0.5f64 };
+    let grad_half = if search > 16.0 { 1.0f64 } else { 0.5f64 };
     let n_d = ((search * 2.0) / step).round() as i32;
     let mut grad_buf = vec![0.0f64; (n_d + 1) as usize];
     let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(n_samples);
@@ -1825,13 +2042,13 @@ fn fit_edge_line(
 
         for k in 0..=n_d {
             let d = -search + k as f64 * step;
-            let (Some(lp), Some(lm)) = (sample_at(t, d + 0.5), sample_at(t, d - 0.5)) else {
+            let (Some(lp), Some(lm)) = (sample_at(t, d + grad_half), sample_at(t, d - grad_half)) else {
                 grad_buf[k as usize] = 0.0;
                 continue;
             };
-            let g = (lp - lm).abs();
+            let g = (lp - lm).abs() * (0.5 / grad_half);
             grad_buf[k as usize] = g;
-            if g < 5.0 {
+            if g < 4.5 {
                 continue;
             }
             // Measure quietness on the outward (backdrop) side.
@@ -1847,7 +2064,12 @@ fn fit_edge_line(
             if !q_ok || (q_out > 4.5 && q_out > g * 0.50) {
                 continue;
             }
-            let dist_penalty = 1.0 - (d.abs() / (search * 2.5)).min(0.4);
+            // Slightly favor outward seams so parallel internal frames are less likely to win.
+            let dist_penalty = if d < 0.0 {
+                1.0 - ((-d) / (search * 4.0)).min(0.20)
+            } else {
+                1.0 - (d / (search * 2.2)).min(0.45)
+            };
             let score = g * dist_penalty / (1.0 + 0.12 * q_out);
             if score > best_score {
                 best_score = score;
@@ -2036,12 +2258,14 @@ fn blend_oriented_side(
         ramp_sum += (in1 - edge).abs();
         inner_sum += (in4 - in3).abs().max((in3 - in2).abs());
         ramp_n += 1;
-        let jump = (in4 - outside).abs();
+        let jump = (in2 - outside).abs();
         if jump >= 8.0 {
             counted += 1;
-            let rem = (edge - in4).abs();
-            let from_out = (edge - outside).abs();
-            if rem > jump * 0.25 && from_out < jump * 1.15 {
+            // Only count samples sitting strictly on the monotonic ramp from outside to inside;
+            // oscillating photo texture (stripes, foliage, checkerboards) should not be inset.
+            let step_from_out = edge - outside;
+            let step_to_in = in2 - edge;
+            if step_from_out * step_to_in > 0.0 && step_to_in.abs() > jump * 0.25 {
                 blended += 1;
             }
         }
@@ -2054,7 +2278,7 @@ fn blend_oriented_side(
     if ramp_n >= 16 {
         let ramp_mean = ramp_sum / ramp_n as f64;
         let inner_mean = inner_sum / ramp_n as f64;
-        if ramp_mean > 6.0 && ramp_mean > inner_mean * 1.65 {
+        if ramp_mean > 6.0 && ramp_mean > inner_mean * 1.85 {
             return true;
         }
     }
