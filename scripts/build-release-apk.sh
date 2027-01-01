@@ -82,7 +82,22 @@ cargo ndk -t arm64-v8a -o "$ROOT/android/app/src/main/jniLibs" build --release -
 printf 'sdk.dir=%s\n' "$SDK" > "$ROOT/android/local.properties"
 
 cd "$ROOT/android"
-"$GRADLE" --no-daemon assembleRelease
+gradle_log="$(mktemp)"
+trap 'rm -f "$gradle_log"' EXIT
+for attempt in 1 2; do
+  gradle_args=(--no-daemon --stacktrace)
+  if (( attempt > 1 )); then
+    gradle_args+=(--refresh-dependencies)
+  fi
+  if "$GRADLE" "${gradle_args[@]}" assembleRelease 2>&1 | tee "$gradle_log"; then
+    break
+  fi
+  if (( attempt == 2 )) || ! grep -qE "was not found in any of the following sources|Could not resolve|Could not GET|Could not HEAD|Read timed out|Connection reset" "$gradle_log"; then
+    exit 1
+  fi
+  echo "Gradle dependency resolution failed (attempt $attempt/2); retrying in 15s with --refresh-dependencies..." >&2
+  sleep 15
+done
 
 APK="$(find "$ROOT/android/app/build/outputs/apk/release" -name '*.apk' | head -n 1)"
 if [[ -z "$APK" ]]; then
