@@ -3,6 +3,11 @@ package rs.phototools
 import android.graphics.Bitmap
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 data class CropRect(
     val x: Int,
@@ -12,6 +17,48 @@ data class CropRect(
 ) {
     val right: Int get() = x + width
     val bottom: Int get() = y + height
+}
+
+data class OrientedCrop(
+    val cx: Double,
+    val cy: Double,
+    val width: Double,
+    val height: Double,
+    val angleDeg: Double,
+) {
+    val isRotated: Boolean get() = abs(angleDeg) > 0.15
+
+    fun localToSource(lx: Double, ly: Double): Pair<Double, Double> {
+        val rad = Math.toRadians(angleDeg)
+        val c = cos(rad)
+        val s = sin(rad)
+        return (cx + lx * c - ly * s) to (cy + lx * s + ly * c)
+    }
+
+    /** Corners [TL, TR, BR, BL] in source pixel coordinates. */
+    fun corners(): List<Pair<Double, Double>> {
+        val hw = width * 0.5
+        val hh = height * 0.5
+        return listOf(
+            localToSource(-hw, -hh),
+            localToSource(hw, -hh),
+            localToSource(hw, hh),
+            localToSource(-hw, hh),
+        )
+    }
+
+    fun boundingRect(imageW: Int, imageH: Int): CropRect {
+        val pts = corners()
+        val minX = pts.minOf { it.first }
+        val maxX = pts.maxOf { it.first }
+        val minY = pts.minOf { it.second }
+        val maxY = pts.maxOf { it.second }
+        val x0 = floor(minX).toInt().coerceIn(0, (imageW - 1).coerceAtLeast(0))
+        val y0 = floor(minY).toInt().coerceIn(0, (imageH - 1).coerceAtLeast(0))
+        val x1 = ceil(maxX).toInt().coerceIn((x0 + 1).coerceAtMost(imageW), imageW)
+        val y1 = ceil(maxY).toInt().coerceIn((y0 + 1).coerceAtMost(imageH), imageH)
+        return CropRect(x0, y0, (x1 - x0).coerceAtLeast(1), (y1 - y0).coerceAtLeast(1))
+    }
 }
 
 enum class ExportMode(val nativeMode: Int, val label: String, val mime: String, val extension: String) {
@@ -30,6 +77,11 @@ data class Analysis(
     val y: Int = 0,
     val width: Int = 0,
     val height: Int = 0,
+    val angleDeg: Double = 0.0,
+    val orientedCx: Double = 0.0,
+    val orientedCy: Double = 0.0,
+    val orientedWidth: Double = 0.0,
+    val orientedHeight: Double = 0.0,
     val ratio: String? = null,
     val confirmed: Boolean = false,
     val weakEdge: String? = null,
@@ -41,6 +93,13 @@ data class Analysis(
 ) {
     val rect: CropRect?
         get() = if (ok && width > 0 && height > 0) CropRect(x, y, width, height) else null
+
+    val oriented: OrientedCrop?
+        get() = if (ok && orientedWidth > 0.0 && orientedHeight > 0.0) {
+            OrientedCrop(orientedCx, orientedCy, orientedWidth, orientedHeight, angleDeg)
+        } else {
+            null
+        }
 }
 
 fun parseAnalysis(json: String): Analysis {
@@ -55,6 +114,11 @@ fun parseAnalysis(json: String): Analysis {
         y = objectJson.optInt("y"),
         width = objectJson.optInt("width"),
         height = objectJson.optInt("height"),
+        angleDeg = objectJson.optDouble("angleDeg", 0.0),
+        orientedCx = objectJson.optDouble("orientedCx", 0.0),
+        orientedCy = objectJson.optDouble("orientedCy", 0.0),
+        orientedWidth = objectJson.optDouble("orientedWidth", 0.0),
+        orientedHeight = objectJson.optDouble("orientedHeight", 0.0),
         ratio = objectJson.optString("ratio").takeUnless { objectJson.isNull("ratio") || it.isEmpty() },
         confirmed = objectJson.optBoolean("confirmed"),
         weakEdge = objectJson.optString("weakEdge").takeUnless { objectJson.isNull("weakEdge") || it.isEmpty() },
@@ -70,6 +134,7 @@ const val EXPORT_MODE_PREF = "export_mode"
 
 /** Lossless is exact only when the crop origin already sits on the MCU grid. */
 fun initialMode(rect: CropRect, analysis: Analysis): ExportMode {
+    if (analysis.oriented?.isRotated == true) return ExportMode.EXACT_JPEG
     val onGrid = analysis.mcuWidth > 0 && analysis.mcuHeight > 0 &&
         rect.x % analysis.mcuWidth == 0 && rect.y % analysis.mcuHeight == 0
     return if (onGrid) ExportMode.LOSSLESS else ExportMode.EXACT_JPEG
@@ -143,8 +208,19 @@ data class PhotoItem(
     val preview: Bitmap,
     val analysis: Analysis,
     val rect: CropRect,
+    val oriented: OrientedCrop? = null,
     val mode: ExportMode = ExportMode.EXACT_JPEG,
     val manual: Boolean = false,
     val savedLabel: String? = null,
     val error: String? = null,
-)
+) {
+    val outputSize: Pair<Int, Int>
+        get() {
+            val rot = oriented?.takeIf { it.isRotated }
+            return if (mode != ExportMode.LOSSLESS && rot != null) {
+                rot.width.roundToInt().coerceAtLeast(1) to rot.height.roundToInt().coerceAtLeast(1)
+            } else {
+                rect.width to rect.height
+            }
+        }
+}

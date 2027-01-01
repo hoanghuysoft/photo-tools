@@ -6,7 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use photo_tools_core::{decode_rgb, detect_jpeg, export, geometry, plan_crop, ExportMode, Rect};
+use photo_tools_core::{
+    decode_rgb, detect_jpeg, export, export_oriented, geometry, plan_crop, ExportMode, OrientedRect,
+};
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -36,13 +38,18 @@ fn main() -> ExitCode {
     };
     let rect = detection.rect;
     println!(
-        "detection x={} y={} width={} height={} inclusive_right={} inclusive_bottom={} ratio={} confirmed={} snapped={} weak={:?} error={:.6} confidence={:.3}",
+        "detection x={} y={} width={} height={} inclusive_right={} inclusive_bottom={} angle_deg={:.3} oriented=({:.1},{:.1} {:.1}x{:.1}) ratio={} confirmed={} snapped={} weak={:?} error={:.6} confidence={:.3}",
         rect.x,
         rect.y,
         rect.width,
         rect.height,
         rect.right() - 1,
         rect.bottom() - 1,
+        detection.angle_deg,
+        detection.oriented.cx,
+        detection.oriented.cy,
+        detection.oriented.width,
+        detection.oriented.height,
         detection.ratio.as_ref().map(|ratio| ratio.label()).unwrap_or_else(|| "custom".into()),
         detection.confirmed,
         detection.snapped,
@@ -81,7 +88,7 @@ fn main() -> ExitCode {
         eprintln!("mkdir: {error}");
         return ExitCode::from(1);
     }
-    match export(&jpeg, rect, ExportMode::ExactJpeg) {
+    match export_oriented(&jpeg, detection.oriented, ExportMode::ExactJpeg) {
         Ok(bytes) => {
             let path = out_dir.join("exact.jpg");
             if let Err(error) = fs::write(&path, &bytes) {
@@ -109,21 +116,15 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    let exact = Rect {
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: rect.height,
-    };
     if let Ok(image) = decode_rgb(&jpeg) {
         let path = out_dir.join("detection.png");
-        if let Err(error) = write_overlay(&image, rect, &path) {
+        if let Err(error) = write_overlay(&image, detection.oriented, &path) {
             eprintln!("overlay: {error}");
             return ExitCode::from(1);
         }
         println!("wrote {}", path.display());
     }
-    match export(&jpeg, exact, ExportMode::Png) {
+    match export_oriented(&jpeg, detection.oriented, ExportMode::Png) {
         Ok(bytes) => {
             let path = out_dir.join("exact.png");
             if let Err(error) = fs::write(&path, &bytes) {
@@ -140,7 +141,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn write_overlay(image: &photo_tools_core::RgbImage, rect: Rect, path: &std::path::Path) -> Result<(), String> {
+fn write_overlay(image: &photo_tools_core::RgbImage, oriented: OrientedRect, path: &std::path::Path) -> Result<(), String> {
     let mut pixels = image.data.clone();
     let width = image.width as i32;
     let height = image.height as i32;
@@ -153,18 +154,20 @@ fn write_overlay(image: &photo_tools_core::RgbImage, rect: Rect, path: &std::pat
         pixels[index + 1] = 220;
         pixels[index + 2] = 80;
     };
-    let x0 = rect.x as i32;
-    let y0 = rect.y as i32;
-    let x1 = rect.right() as i32 - 1;
-    let y1 = rect.bottom() as i32 - 1;
-    for thickness in 0..3 {
-        for x in x0..=x1 {
-            paint(x, y0 + thickness, &mut pixels);
-            paint(x, y1 - thickness, &mut pixels);
-        }
-        for y in y0..=y1 {
-            paint(x0 + thickness, y, &mut pixels);
-            paint(x1 - thickness, y, &mut pixels);
+    let corners = oriented.corners();
+    for i in 0..4 {
+        let (x0, y0) = corners[i];
+        let (x1, y1) = corners[(i + 1) % 4];
+        let steps = ((x1 - x0).hypot(y1 - y0).ceil() as usize).max(1);
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let x = (x0 + (x1 - x0) * t).round() as i32;
+            let y = (y0 + (y1 - y0) * t).round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    paint(x + dx, y + dy, &mut pixels);
+                }
+            }
         }
     }
     let file = std::fs::File::create(path).map_err(|error| error.to_string())?;

@@ -10,7 +10,7 @@ use std::os::raw::{c_char, c_int, c_ulong, c_void};
 
 use crate::image::{decode_rgb, sampling_factors, RgbImage};
 use crate::jpeg_encode::encode_matching_jpeg;
-use crate::{err, Error, Rect};
+use crate::{err, Error, OrientedRect, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportMode {
@@ -122,6 +122,35 @@ pub fn export(jpeg: &[u8], requested: Rect, mode: ExportMode) -> Result<Vec<u8>,
     }
 }
 
+/// Export an oriented (possibly rotated) rectangle.
+///
+/// When `oriented.is_rotated()` is false, this delegates to [`export`] using the
+/// clamped axis-aligned rectangle. For rotated crops, `ExactJpeg` and `Png`
+/// resample the photo back to upright using Catmull-Rom bicubic interpolation.
+/// `Lossless` cannot de-rotate DCT blocks, so it crops the bounding rectangle.
+pub fn export_oriented(jpeg: &[u8], oriented: OrientedRect, mode: ExportMode) -> Result<Vec<u8>, Error> {
+    let geom = geometry(jpeg)?;
+    if !oriented.is_rotated() {
+        return export(jpeg, oriented.bounding_rect(geom.width, geom.height), mode);
+    }
+    match mode {
+        ExportMode::Lossless => {
+            let bounds = oriented.bounding_rect(geom.width, geom.height);
+            export(jpeg, bounds, ExportMode::Lossless)
+        }
+        ExportMode::ExactJpeg => {
+            let image = decode_rgb(jpeg)?;
+            let straightened = crop_oriented_rgb(&image, oriented)?;
+            encode_matching_jpeg(jpeg, &straightened)
+        }
+        ExportMode::Png => {
+            let image = decode_rgb(jpeg)?;
+            let straightened = crop_oriented_rgb(&image, oriented)?;
+            encode_png(&straightened)
+        }
+    }
+}
+
 fn lossless_crop(jpeg: &[u8], used: Rect) -> Result<Vec<u8>, Error> {
     // TJXOPT_CROP, and not TJXOPT_COPYNONE, so EXIF and ICC stay.
     lossless_crop_mozjpeg(jpeg, used.x as c_int, used.y as c_int, used.width as c_int, used.height as c_int)
@@ -222,6 +251,73 @@ fn crop_rgb(image: &RgbImage, rect: Rect) -> Result<RgbImage, Error> {
         height: rect.height,
         data,
     })
+}
+
+fn crop_oriented_rgb(image: &RgbImage, oriented: OrientedRect) -> Result<RgbImage, Error> {
+    let out_w = oriented.width.round() as i64;
+    let out_h = oriented.height.round() as i64;
+    if out_w < 1 || out_h < 1 || out_w > 16384 || out_h > 16384 {
+        return Err(err("oriented crop size is out of range"));
+    }
+    let out_w = out_w as u32;
+    let out_h = out_h as u32;
+    let src_w = image.width as i32;
+    let src_h = image.height as i32;
+    let rad = oriented.angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let half_w = (out_w as f64 - 1.0) * 0.5;
+    let half_h = (out_h as f64 - 1.0) * 0.5;
+    let mut data = vec![0u8; out_w as usize * out_h as usize * 3];
+
+    for oy in 0..out_h {
+        let ly = oy as f64 - half_h;
+        let dst_row = oy as usize * out_w as usize * 3;
+        for ox in 0..out_w {
+            let lx = ox as f64 - half_w;
+            let sx = oriented.cx + lx * c - ly * s;
+            let sy = oriented.cy + lx * s + ly * c;
+            let ix = sx.floor() as i32;
+            let iy = sy.floor() as i32;
+            let fx = sx - ix as f64;
+            let fy = sy - iy as f64;
+            let wx = catmull_rom_weights(fx);
+            let wy = catmull_rom_weights(fy);
+
+            let mut acc = [0.0f64; 3];
+            for j in -1..=2i32 {
+                let row = (iy + j).clamp(0, src_h - 1) as usize * src_w as usize;
+                let wj = wy[(j + 1) as usize];
+                for i in -1..=2i32 {
+                    let col = (ix + i).clamp(0, src_w - 1) as usize;
+                    let w = wj * wx[(i + 1) as usize];
+                    let p = (row + col) * 3;
+                    acc[0] += image.data[p] as f64 * w;
+                    acc[1] += image.data[p + 1] as f64 * w;
+                    acc[2] += image.data[p + 2] as f64 * w;
+                }
+            }
+            let d = dst_row + ox as usize * 3;
+            data[d] = acc[0].round().clamp(0.0, 255.0) as u8;
+            data[d + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
+            data[d + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(RgbImage {
+        width: out_w,
+        height: out_h,
+        data,
+    })
+}
+
+fn catmull_rom_weights(t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
 }
 
 fn encode_png(image: &RgbImage) -> Result<Vec<u8>, Error> {

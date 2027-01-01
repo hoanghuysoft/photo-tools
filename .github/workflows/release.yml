@@ -1,0 +1,151 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.0.1 or 1.0.1)"
+        required: true
+        type: string
+      version_code:
+        description: "Optional positive integer Android versionCode (auto-computed if blank)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        type: boolean
+        default: false
+      notes:
+        description: "Optional extra release notes prepended to generated notes"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-unsigned-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate and normalize tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          raw="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+          if [[ ! "$raw" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid tag '$raw'. Expected format like v1.0.1 or 1.0.1." >&2
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+          suffix="${BASH_REMATCH[4]:-}"
+          version_name="${major}.${minor}.${patch}${suffix}"
+          tag_name="v${version_name}"
+
+          if [[ -n "$INPUT_VERSION_CODE" ]]; then
+            if [[ ! "$INPUT_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Invalid version_code '$INPUT_VERSION_CODE'. Must be a positive integer." >&2
+              exit 1
+            fi
+            version_code="$INPUT_VERSION_CODE"
+          else
+            # Deterministic monotonically increasing code from semver (e.g. 1.2.3 -> 10203)
+            version_code="$((10#$major * 10000 + 10#$minor * 100 + 10#$patch))"
+            if (( version_code < 1 )); then
+              version_code=1
+            fi
+          fi
+
+          echo "tag_name=$tag_name" >> "$GITHUB_OUTPUT"
+          echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+          echo "Prepared release $tag_name (versionName=$version_name, versionCode=$version_code)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y nasm cmake unzip
+
+      - name: Android SDK
+        run: ./scripts/setup-android-sdk.sh
+
+      - name: Unit tests
+        run: cargo test --workspace -- --test-threads=8
+
+      - name: Build unsigned release APK
+        env:
+          PHOTO_TOOLS_UNSIGNED: "true"
+          PHOTO_TOOLS_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          PHOTO_TOOLS_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: ./scripts/build-release-apk.sh --unsigned
+
+      - name: Package release assets
+        env:
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          apk_src="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          if [[ -z "$apk_src" ]]; then
+            echo "No release APK found" >&2
+            exit 1
+          fi
+          apk_out="dist/PhotoTools-${TAG_NAME}-arm64-v8a-unsigned.apk"
+          mapping_out="dist/PhotoTools-${TAG_NAME}-mapping.txt"
+          sums_out="dist/PhotoTools-${TAG_NAME}-sha256.txt"
+          cp -f "$apk_src" "$apk_out"
+          cp -f android/app/build/outputs/mapping/release/mapping.txt "$mapping_out"
+          (cd dist && sha256sum "$(basename "$apk_out")" "$(basename "$mapping_out")" > "$(basename "$sums_out")")
+          ls -lh dist
+
+      - name: Create Git tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+            git push origin "$TAG_NAME"
+          fi
+
+          notes_args=(--generate-notes)
+          if [[ -n "$EXTRA_NOTES" ]]; then
+            printf '%s\n\n' "$EXTRA_NOTES" > /tmp/release-notes.md
+            notes_args=(--notes-file /tmp/release-notes.md --generate-notes)
+          fi
+
+          pre_args=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            pre_args=(--prerelease)
+          fi
+
+          gh release create "$TAG_NAME" \
+            "dist/PhotoTools-${TAG_NAME}-arm64-v8a-unsigned.apk" \
+            "dist/PhotoTools-${TAG_NAME}-mapping.txt" \
+            "dist/PhotoTools-${TAG_NAME}-sha256.txt" \
+            --title "Photo Tools $TAG_NAME (Unsigned)" \
+            "${notes_args[@]}" \
+            "${pre_args[@]}"

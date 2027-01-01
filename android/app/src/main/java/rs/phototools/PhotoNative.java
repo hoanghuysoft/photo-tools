@@ -21,6 +21,17 @@ public final class PhotoNative {
     /** Cropped file bytes. Mode is one of the MODE_* constants. */
     public static native byte[] export(byte[] jpeg, int x, int y, int width, int height, int mode);
 
+    /** Straightened crop bytes for a rotated rectangle. Mode is one of the MODE_* constants. */
+    public static native byte[] exportOriented(
+        byte[] jpeg,
+        double cx,
+        double cy,
+        double width,
+        double height,
+        double angleDeg,
+        int mode
+    );
+
     /**
      * Optimise one image. {@code options} is
      * {@code format,fidelity,quality,strip} with format auto|jpeg|webp|avif,

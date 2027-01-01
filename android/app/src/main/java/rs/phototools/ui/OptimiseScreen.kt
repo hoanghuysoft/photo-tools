@@ -9,12 +9,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.rememberScrollState as rememberRowScrollState
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,8 +25,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -44,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +55,7 @@ import org.json.JSONObject
 import rs.phototools.HistoryStore
 import rs.phototools.OriginalTarget
 import rs.phototools.PhotoNative
+import rs.phototools.R
 import rs.phototools.saveToPictures
 import rs.phototools.shareBytes
 import java.text.SimpleDateFormat
@@ -130,67 +133,116 @@ internal fun OptimiseScreen(
             .apply()
     }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Text(
-            "Encodes each photo a few times and keeps the smallest file that still scores above the similarity bar. Auto tries JPEG, WebP, and AVIF.",
+            "Encodes each photo a few times and keeps the smallest file above the similarity bar. Auto compares JPEG, WebP, and AVIF.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(8.dp))
-        Text("Format", style = MaterialTheme.typography.labelLarge)
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.horizontalScroll(rememberRowScrollState()),
-        ) {
-            listOf("auto" to "Auto", "jpeg" to "JPEG", "webp" to "WebP", "avif" to "AVIF").forEach { (id, label) ->
-                FilterChip(selected = format == id, onClick = { format = id; rememberSettings() }, label = { Text(label) })
-            }
-        }
-        Text("How close", style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("identical" to "Identical", "close" to "Very close", "smaller" to "Smaller").forEach { (id, label) ->
-                FilterChip(
-                    selected = fidelity == id,
-                    onClick = { fidelity = id; rememberSettings() },
-                    label = { Text(label) },
-                )
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text("Search for the quality", modifier = Modifier.weight(1f))
-            Switch(checked = search, onCheckedChange = { search = it; rememberSettings() })
-        }
-        if (!search) {
-            Text("Quality ${quality.toInt()}")
-            Slider(
-                value = quality,
-                onValueChange = { quality = it },
-                onValueChangeFinished = { rememberSettings() },
-                valueRange = 20f..96f,
+
+        SectionCard(contentPadding = PaddingValues(16.dp)) {
+            Text("Format", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(10.dp))
+            ExpressiveSegmentedChoice(
+                options = listOf("auto" to "Auto", "jpeg" to "JPEG", "webp" to "WebP", "avif" to "AVIF"),
+                selected = format,
+                onSelect = {
+                    format = it
+                    rememberSettings()
+                },
+            )
+            Spacer(Modifier.height(16.dp))
+            Text("Similarity bar", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(10.dp))
+            ExpressiveSegmentedChoice(
+                options = listOf("identical" to "Identical", "close" to "Close", "smaller" to "Smaller"),
+                selected = fidelity,
+                onSelect = {
+                    fidelity = it
+                    rememberSettings()
+                },
             )
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.weight(1f)) {
-                Text("Strip metadata")
-                Text(
-                    "Orientation is kept in the pixels. Other tags are dropped when this is on.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
+        SectionCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
+            SettingSwitchRow(
+                title = "Search for best quality",
+                subtitle = "Binary-searches quality between 20 and 96 to hit the target SSIM.",
+                checked = search,
+                onCheckedChange = {
+                    search = it
+                    rememberSettings()
+                },
+            )
+            AnimatedVisibility(visible = !search) {
+                Column(Modifier.padding(bottom = 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Fixed quality", style = MaterialTheme.typography.labelLarge)
+                        StatusPill(text = "${quality.toInt()}")
+                    }
+                    Slider(
+                        value = quality,
+                        onValueChange = { quality = it },
+                        onValueChangeFinished = { rememberSettings() },
+                        valueRange = 20f..96f,
+                    )
+                }
             }
-            Switch(checked = strip, onCheckedChange = { strip = it; rememberSettings() })
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            SettingSwitchRow(
+                title = "Strip metadata",
+                subtitle = "Keeps pixel orientation and drops other EXIF/APP tags.",
+                checked = strip,
+                onCheckedChange = {
+                    strip = it
+                    rememberSettings()
+                },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            SettingSwitchRow(
+                title = "Delete original after saving",
+                subtitle = "Asks for system confirmation once saved.",
+                checked = deleteOriginal,
+                onCheckedChange = onDeleteOriginal,
+            )
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text("Delete original after saving", modifier = Modifier.weight(1f))
-            Switch(checked = deleteOriginal, onCheckedChange = onDeleteOriginal)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
-            OutlinedButton(onClick = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }) {
-                Text("Add")
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilledTonalButton(
+                onClick = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_add),
+                    contentDescription = null,
+                    modifier = Modifier.padding(end = 6.dp).size(18.dp),
+                )
+                Text(if (sources.isEmpty()) "Add photos" else "Add (${sources.size})")
             }
             if (busy) {
-                OutlinedButton(onClick = { cancel.set(true) }) { Text("Cancel") }
+                OutlinedButton(onClick = { cancel.set(true) }) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = null,
+                        modifier = Modifier.padding(end = 6.dp).size(18.dp),
+                    )
+                    Text("Cancel")
+                }
             }
+            Spacer(Modifier.weight(1f))
             Button(
                 enabled = sources.isNotEmpty() && !busy,
                 onClick = {
@@ -231,32 +283,62 @@ internal fun OptimiseScreen(
                         status = if (originalBytes == 0L) {
                             ""
                         } else {
-                            "Saved ${saved / 1024} KB total (${percent(saved, originalBytes)}%)."
+                            "Saved ${saved / 1024} KB total (${percent(saved, originalBytes)}% smaller)."
                         }
                         busy = false
                         progress = ""
                     }
                 },
-            ) { Text("Optimise") }
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_auto_awesome),
+                    contentDescription = null,
+                    modifier = Modifier.padding(end = 6.dp).size(18.dp),
+                )
+                Text("Optimise")
+            }
         }
-        if (busy) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text(progress, style = MaterialTheme.typography.bodySmall)
+
+        AnimatedVisibility(visible = busy) {
+            ExpressiveBusyBanner(label = progress)
         }
-        if (status.isNotEmpty()) {
-            Text(status, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(vertical = 4.dp))
+
+        AnimatedVisibility(visible = status.isNotEmpty()) {
+            SectionCard(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    status,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
         }
+
+        if (sources.isEmpty() && jobs.isEmpty()) {
+            EmptyStateCard(
+                iconRes = R.drawable.ic_compress,
+                title = "Shrink without losing clarity",
+                body = "Choose one or more photos to compare JPEG, WebP, and AVIF automatically.",
+                actionLabel = "Choose photos",
+                actionIconRes = R.drawable.ic_photo_library,
+                onAction = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
+            )
+        }
+
         jobs.forEach { job ->
             OptimiseRow(job, onShare = { report ->
                 val name = outputName(job.source.name, report.extension)
                 shareBytes(context, name, report.mime, report.bytes)
             })
         }
+
         val ready = jobs.mapNotNull { job -> job.report?.let { job to it } }
         if (ready.isNotEmpty()) {
             Button(
                 enabled = !busy,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                 onClick = {
                     scope.launch {
                         val targets = mutableListOf<OriginalTarget>()
@@ -280,47 +362,127 @@ internal fun OptimiseScreen(
                         if (deleteOriginal) onSaved(targets)
                     }
                 },
-            ) { Text("Save") }
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_save),
+                    contentDescription = null,
+                    modifier = Modifier.padding(end = 8.dp).size(18.dp),
+                )
+                Text("Save ${ready.size} optimised")
+            }
         }
         Spacer(Modifier.height(16.dp))
     }
 }
 
 @Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
 private fun OptimiseRow(job: OptimiseJob, onShare: (OptimiseReport) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-        Text(job.source.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        val report = job.report
+    val report = job.report
+    SectionCard(contentPadding = PaddingValues(16.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                job.source.name,
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (report != null && !report.keptOriginal) {
+                val saved = (job.source.bytes.size - report.bytes.size).coerceAtLeast(0).toLong()
+                StatusPill(
+                    text = "-${percent(saved, job.source.bytes.size.toLong())}% ${report.format.uppercase(Locale.US)}",
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            } else if (report != null) {
+                StatusPill(text = "Original kept")
+            } else if (job.error != null) {
+                StatusPill(
+                    text = "Failed",
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
         Text(
             when {
                 job.error != null -> job.error
                 report == null -> "Waiting"
-                report.keptOriginal -> "${kb(job.source.bytes.size)} kept. ${report.message}"
-                else -> "${kb(job.source.bytes.size)} → ${kb(report.bytes.size)} ${report.format.uppercase(Locale.US)} · ${report.message}"
+                report.keptOriginal -> "${kb(job.source.bytes.size)} kept · ${report.message}"
+                else -> "${kb(job.source.bytes.size)} → ${kb(report.bytes.size)} · ${report.message}"
             },
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (job.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+        Spacer(Modifier.height(10.dp))
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Thumb(job.before, "Before")
             Thumb(job.after ?: job.before, "After")
-        }
-        if (report != null) {
-            OutlinedButton(onClick = { onShare(report) }, modifier = Modifier.padding(top = 4.dp)) { Text("Share") }
+            Spacer(Modifier.weight(1f))
+            if (report != null) {
+                FilledTonalButton(onClick = { onShare(report) }) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_share),
+                        contentDescription = null,
+                        modifier = Modifier.padding(end = 6.dp).size(18.dp),
+                    )
+                    Text("Share")
+                }
+            }
         }
     }
 }
 
 @Composable
 private fun Thumb(bitmap: android.graphics.Bitmap?, label: String) {
-    Column {
-        Text(label, style = MaterialTheme.typography.labelSmall)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         if (bitmap != null) {
             Image(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = label,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.size(96.dp).clip(RoundedCornerShape(8.dp)),
+                modifier = Modifier
+                    .size(80.dp)
+                    .clip(RoundedCornerShape(14.dp)),
             )
         }
     }

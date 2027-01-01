@@ -9,6 +9,10 @@ val releaseStorePassword = System.getenv("PHOTO_TOOLS_STORE_PASS") ?: "phototool
 val keyAliasName = System.getenv("PHOTO_TOOLS_KEY_ALIAS") ?: "phototools"
 val releaseKeyPassword = System.getenv("PHOTO_TOOLS_KEY_PASS") ?: "phototools"
 
+val releaseVersionName = System.getenv("PHOTO_TOOLS_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0"
+val releaseVersionCode = System.getenv("PHOTO_TOOLS_VERSION_CODE")?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+val unsignedRelease = System.getenv("PHOTO_TOOLS_UNSIGNED") == "true"
+
 android {
     namespace = "rs.phototools"
     compileSdk {
@@ -21,19 +25,21 @@ android {
         applicationId = "rs.phototools"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
 
     signingConfigs {
-        create("release") {
-            storeFile = file(keystorePath)
-            storePassword = releaseStorePassword
-            keyAlias = keyAliasName
-            keyPassword = releaseKeyPassword
+        if (!unsignedRelease) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = releaseStorePassword
+                keyAlias = keyAliasName
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -45,7 +51,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (unsignedRelease) null else signingConfigs.getByName("release")
         }
     }
 
@@ -77,7 +83,8 @@ android {
 }
 
 dependencies {
-    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+    // 2026.12.00 includes stable Compose Material 3 1.5.0 with Material 3 Expressive APIs.
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")

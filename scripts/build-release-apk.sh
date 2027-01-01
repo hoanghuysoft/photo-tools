@@ -42,22 +42,38 @@ command -v cmake >/dev/null 2>&1 || {
   exit 1
 }
 
-KEY_DIR="$ROOT/signing"
-mkdir -p "$KEY_DIR"
-KEYSTORE="$KEY_DIR/release.keystore"
-if [[ ! -f "$KEYSTORE" ]]; then
-  keytool -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -alias phototools \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass phototools -keypass phototools \
-    -dname "CN=Photo Tools, OU=Build, O=Photo Tools, C=US"
-fi
+UNSIGNED="${PHOTO_TOOLS_UNSIGNED:-false}"
+for arg in "$@"; do
+  case "$arg" in
+    --unsigned) UNSIGNED="true" ;;
+    *)
+      echo "unknown option: $arg (expected --unsigned)" >&2
+      exit 2
+      ;;
+  esac
+done
+export PHOTO_TOOLS_UNSIGNED="$UNSIGNED"
 
-export PHOTO_TOOLS_KEYSTORE="$KEYSTORE"
-export PHOTO_TOOLS_STORE_PASS="${PHOTO_TOOLS_STORE_PASS:-phototools}"
-export PHOTO_TOOLS_KEY_ALIAS="${PHOTO_TOOLS_KEY_ALIAS:-phototools}"
-export PHOTO_TOOLS_KEY_PASS="${PHOTO_TOOLS_KEY_PASS:-phototools}"
+if [[ "$UNSIGNED" != "true" ]]; then
+  KEY_DIR="$ROOT/signing"
+  mkdir -p "$KEY_DIR"
+  KEYSTORE="$KEY_DIR/release.keystore"
+  if [[ ! -f "$KEYSTORE" ]]; then
+    keytool -genkeypair -v \
+      -keystore "$KEYSTORE" \
+      -alias phototools \
+      -keyalg RSA -keysize 2048 -validity 10000 \
+      -storepass phototools -keypass phototools \
+      -dname "CN=Photo Tools, OU=Build, O=Photo Tools, C=US"
+  fi
+
+  export PHOTO_TOOLS_KEYSTORE="$KEYSTORE"
+  export PHOTO_TOOLS_STORE_PASS="${PHOTO_TOOLS_STORE_PASS:-phototools}"
+  export PHOTO_TOOLS_KEY_ALIAS="${PHOTO_TOOLS_KEY_ALIAS:-phototools}"
+  export PHOTO_TOOLS_KEY_PASS="${PHOTO_TOOLS_KEY_PASS:-phototools}"
+else
+  echo "Building UNSIGNED release APK"
+fi
 
 echo "Building libphoto_tools.so (arm64, release, size profile)"
 cd "$ROOT"
@@ -85,6 +101,10 @@ ls -lh "$APK"
 echo "mapping.txt lines: $(wc -l < "$MAPPING")"
 unzip -l "$APK" | awk '/libphoto_tools|classes.dex|AndroidManifest/{print}'
 if mkdir -p /opt/cursor/artifacts 2>/dev/null; then
-  cp -f "$APK" /opt/cursor/artifacts/PhotoTools-release.apk
+  if [[ "$UNSIGNED" == "true" ]]; then
+    cp -f "$APK" /opt/cursor/artifacts/PhotoTools-release-unsigned.apk
+  else
+    cp -f "$APK" /opt/cursor/artifacts/PhotoTools-release.apk
+  fi
   cp -f "$MAPPING" /opt/cursor/artifacts/mapping.txt
 fi

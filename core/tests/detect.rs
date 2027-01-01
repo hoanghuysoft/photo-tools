@@ -478,3 +478,168 @@ fn expect_fixture(env: &str, x: u32, y: u32, right: u32, bottom: u32, ratio: &st
         detection.confidence
     );
 }
+
+fn rotated_story(
+    canvas_w: usize,
+    canvas_h: usize,
+    cx: f64,
+    cy: f64,
+    photo_w: usize,
+    photo_h: usize,
+    angle_deg: f64,
+    seed: u64,
+    internal_bar: bool,
+) -> RgbImage {
+    let mut rng = Rng(seed);
+    let mut sharp = vec![0.0f32; photo_w * photo_h];
+    for row in 0..photo_h {
+        for col in 0..photo_w {
+            let noise = (rng.next() % 256) as f32;
+            let checker = if (col / 5 + row / 4) % 2 == 0 { 150.0 } else { 0.0 };
+            sharp[row * photo_w + col] = (noise * 0.7 + checker).clamp(0.0, 255.0);
+        }
+    }
+    if internal_bar {
+        let bar_x = photo_w / 2;
+        for row in 20..photo_h.saturating_sub(20) {
+            for col in bar_x..bar_x.saturating_add(5).min(photo_w) {
+                sharp[row * photo_w + col] = 255.0;
+            }
+        }
+        let bar_y = photo_h / 2;
+        for row in bar_y..bar_y.saturating_add(5).min(photo_h) {
+            for col in 8..photo_w.saturating_sub(8) {
+                sharp[row * photo_w + col] = 0.0;
+            }
+        }
+    }
+    let mut back = vec![0.0f32; canvas_w * canvas_h];
+    for y in 0..canvas_h {
+        let sy = y * photo_h / canvas_h;
+        for x in 0..canvas_w {
+            let sx = x * photo_w / canvas_w;
+            back[y * canvas_w + x] = sharp[sy * photo_w + sx];
+        }
+    }
+    box_blur(&mut back, canvas_w, canvas_h, 9, 3);
+
+    let rad = angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let hw = photo_w as f64 * 0.5;
+    let hh = photo_h as f64 * 0.5;
+    let mut data = Vec::with_capacity(canvas_w * canvas_h * 3);
+    for y in 0..canvas_h {
+        for x in 0..canvas_w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let lx = dx * c + dy * s;
+            let ly = -dx * s + dy * c;
+            let value = if lx.abs() <= hw && ly.abs() <= hh {
+                let px = (lx + hw).floor().clamp(0.0, (photo_w - 1) as f64) as usize;
+                let py = (ly + hh).floor().clamp(0.0, (photo_h - 1) as f64) as usize;
+                sharp[py * photo_w + px]
+            } else {
+                back[y * canvas_w + x]
+            };
+            let byte = value.round().clamp(0.0, 255.0) as u8;
+            data.extend_from_slice(&[byte, byte, byte]);
+        }
+    }
+    RgbImage {
+        width: canvas_w as u32,
+        height: canvas_h as u32,
+        data,
+    }
+}
+
+#[test]
+fn synthetic_rotated_stories() {
+    let cases = [
+        ("tilt -3.3 3:4", 576, 1024, 290.0, 510.0, 390, 520, -3.3, 41, false, "3:4"),
+        ("tilt +5.5 3:4", 600, 1060, 300.0, 520.0, 390, 520, 5.5, 42, false, "3:4"),
+        ("tilt -12.0 3:4", 600, 1060, 305.0, 530.0, 360, 480, -12.0, 43, true, "3:4"),
+        ("tilt +22.0 3:4", 640, 1100, 320.0, 540.0, 300, 400, 22.0, 44, false, "3:4"),
+        ("tilt -33.0 3:4", 640, 1100, 320.0, 550.0, 270, 360, -33.0, 45, false, "3:4"),
+        ("tilt +8.0 4:3", 720, 960, 355.0, 470.0, 480, 360, 8.0, 46, false, "4:3"),
+        ("tilt -4.0 off-center", 720, 1180, 340.0, 500.0, 420, 560, -4.0, 47, false, "3:4"),
+        ("tilt +1.8 subtle", 600, 1024, 300.0, 512.0, 420, 560, 1.8, 48, false, "3:4"),
+    ];
+    for (label, cw, ch, cx, cy, pw, ph, angle, seed, bar, ratio) in cases {
+        let image = rotated_story(cw, ch, cx, cy, pw, ph, angle, seed, bar);
+        let detection = detect_rgb(&image).unwrap_or_else(|| panic!("{label}: no rectangle"));
+        let ang_err = (detection.angle_deg - angle).abs();
+        assert!(
+            ang_err <= 0.35,
+            "{label}: angle got {:.3}, expected {:.3} (err {:.3})",
+            detection.angle_deg,
+            angle,
+            ang_err
+        );
+        assert!(
+            (detection.oriented.cx - cx).abs() <= 4.0 && (detection.oriented.cy - cy).abs() <= 4.0,
+            "{label}: center got ({:.1}, {:.1}), expected ({cx:.1}, {cy:.1})",
+            detection.oriented.cx,
+            detection.oriented.cy
+        );
+        assert!(
+            (detection.oriented.width - pw as f64).abs() <= 8.0
+                && (detection.oriented.height - ph as f64).abs() <= 8.0,
+            "{label}: size got {:.1}x{:.1}, expected {pw}x{ph}",
+            detection.oriented.width,
+            detection.oriented.height
+        );
+        assert_eq!(
+            detection.ratio.map(AspectRatio::label).as_deref(),
+            Some(ratio),
+            "{label}: {detection:?}"
+        );
+        assert!(
+            detection.confidence >= 0.7,
+            "{label}: low confidence {:.3}",
+            detection.confidence
+        );
+    }
+}
+
+#[test]
+fn fixture_rotated_story_sample() {
+    let Some(path) = std::env::var_os("PHOTO_TOOLS_FIXTURE_ROTATED") else {
+        eprintln!("skip fixture: PHOTO_TOOLS_FIXTURE_ROTATED is unset");
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    if !path.is_file() {
+        eprintln!("skip fixture: {} is missing", path.display());
+        return;
+    }
+    let jpeg = std::fs::read(&path).unwrap();
+    let detection = detect_jpeg(&jpeg)
+        .unwrap()
+        .unwrap_or_else(|| panic!("rotated fixture: no rectangle"));
+    assert!(
+        (detection.angle_deg - (-3.3)).abs() <= 0.25,
+        "rotated fixture angle {}",
+        detection.angle_deg
+    );
+    assert_eq!(
+        detection.ratio.map(AspectRatio::label).as_deref(),
+        Some("3:4"),
+        "{detection:?}"
+    );
+    assert!(detection.confirmed, "{detection:?}");
+    assert!(detection.confidence >= 0.8, "confidence {}", detection.confidence);
+
+    let straightened_png =
+        photo_tools_core::export_oriented(&jpeg, detection.oriented, photo_tools_core::ExportMode::Png)
+            .unwrap();
+    assert!(!straightened_png.is_empty());
+    let straightened_jpg = photo_tools_core::export_oriented(
+        &jpeg,
+        detection.oriented,
+        photo_tools_core::ExportMode::ExactJpeg,
+    )
+    .unwrap();
+    let decoded = photo_tools_core::decode_rgb(&straightened_jpg).unwrap();
+    assert_eq!(decoded.width, detection.oriented.width.round() as u32);
+    assert_eq!(decoded.height, detection.oriented.height.round() as u32);
+}

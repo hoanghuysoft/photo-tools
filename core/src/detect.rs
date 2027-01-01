@@ -7,7 +7,7 @@
 
 use crate::image::RgbImage;
 use crate::ratio::{closest_ratio, within_confirmation, AspectRatio};
-use crate::{decode_rgb, Rect};
+use crate::{decode_rgb, OrientedRect, Rect};
 
 /// Below this, the app should open the manual crop instead of saving.
 pub const LOW_CONFIDENCE: f64 = 0.5;
@@ -38,6 +38,8 @@ impl Edge {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Detection {
     pub rect: Rect,
+    pub oriented: OrientedRect,
+    pub angle_deg: f64,
     pub ratio: Option<AspectRatio>,
     pub aspect: f64,
     pub ratio_error: f64,
@@ -60,8 +62,39 @@ pub fn detect_rgb(image: &RgbImage) -> Option<Detection> {
     }
     let luma = to_luma(&image.data);
     let detail = detail_map(&luma, width, height);
+
+    let axis = detect_axis_aligned(&luma, &detail, width, height);
+    if let Some(ref found) = axis {
+        // High-confidence straight story with clean borders: fast path, no rotation search needed.
+        if found.confidence >= 0.78 && border_is_clean_luma(&luma, width, height, found.rect) {
+            return axis;
+        }
+    }
+
+    let oriented = detect_oriented(&luma, &detail, width, height);
+    match (axis, oriented) {
+        (Some(a), Some(o)) => {
+            if !o.oriented.is_rotated() {
+                return Some(a);
+            }
+            let axis_clean = border_is_clean_luma(&luma, width, height, a.rect);
+            if !axis_clean && o.confidence >= 0.45 {
+                Some(o)
+            } else if o.confidence > a.confidence + 0.12 && !a.snapped {
+                Some(o)
+            } else {
+                Some(a)
+            }
+        }
+        (None, Some(o)) => Some(o),
+        (Some(a), None) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn detect_axis_aligned(luma: &[u8], detail: &[u16], width: usize, height: usize) -> Option<Detection> {
     let scale = if width.max(height) > 900 { 2 } else { 1 };
-    let (cw, ch, coarse) = downsample(&luma, width, height, scale);
+    let (cw, ch, coarse) = downsample(luma, width, height, scale);
     let vertical = line_scores(&coarse, cw, ch, true);
     if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
         let mut ranked = vertical.clone();
@@ -83,21 +116,21 @@ pub fn detect_rgb(image: &RgbImage) -> Option<Detection> {
     let (top_c, bottom_c, top_votes, bottom_votes) =
         best_horizontal_pair(&horizontal, ch, left_c, right_c, y_span_lo, y_span_hi)?;
 
-    let mut left = refine_vertical(&luma, width, height, left_c * scale, top_c * scale, bottom_c * scale, scale, true);
-    let mut right = refine_vertical(&luma, width, height, right_c * scale, top_c * scale, bottom_c * scale, scale, false);
-    let mut top = refine_horizontal(&luma, width, height, top_c * scale, left, right, scale, true);
-    let mut bottom = refine_horizontal(&luma, width, height, bottom_c * scale, left, right, scale, false);
+    let mut left = refine_vertical(luma, width, height, left_c * scale, top_c * scale, bottom_c * scale, scale, true);
+    let mut right = refine_vertical(luma, width, height, right_c * scale, top_c * scale, bottom_c * scale, scale, false);
+    let mut top = refine_horizontal(luma, width, height, top_c * scale, left, right, scale, true);
+    let mut bottom = refine_horizontal(luma, width, height, bottom_c * scale, left, right, scale, false);
     if right <= left + 16 || bottom <= top + 16 {
         return None;
     }
 
     let strengths = [
-        edge_strength(&luma, width, left, top, bottom, true, true),
-        edge_strength(&luma, width, right, top, bottom, true, false),
-        edge_strength(&luma, width, top, left, right, false, true),
-        edge_strength(&luma, width, bottom, left, right, false, false),
+        edge_strength(luma, width, left, top, bottom, true, true),
+        edge_strength(luma, width, right, top, bottom, true, false),
+        edge_strength(luma, width, top, left, right, false, true),
+        edge_strength(luma, width, bottom, left, right, false, false),
     ];
-    let soft = soft_edges(&luma, width, left, top, right, bottom, &strengths);
+    let soft = soft_edges(luma, width, left, top, right, bottom, &strengths);
 
     let mut rect = Rect {
         x: left as u32,
@@ -150,8 +183,8 @@ pub fn detect_rgb(image: &RgbImage) -> Option<Detection> {
         }
     }
 
-    extend_smooth_top(&luma, &detail, width, height, &mut left, &mut top, &mut right, &mut bottom, &mut snapped, &mut weak_edge);
-    inset_blends(&luma, width, height, &mut left, &mut top, &mut right, &mut bottom);
+    extend_smooth_top(luma, detail, width, height, &mut left, &mut top, &mut right, &mut bottom, &mut snapped, &mut weak_edge);
+    inset_blends(luma, width, height, &mut left, &mut top, &mut right, &mut bottom);
     if right <= left + 16 || bottom <= top + 16 {
         return None;
     }
@@ -164,7 +197,7 @@ pub fn detect_rgb(image: &RgbImage) -> Option<Detection> {
     if !rect.contains_origin(width as u32, height as u32) {
         return None;
     }
-    let contrast = sharpness_ratio(&detail, width, height, rect);
+    let contrast = sharpness_ratio(detail, width, height, rect);
     if contrast < 1.02 {
         if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
             eprintln!("reject contrast {contrast:.2} {rect:?}");
@@ -198,8 +231,11 @@ pub fn detect_rgb(image: &RgbImage) -> Option<Detection> {
             "detect {rect:?} ratio={ratio:?} conf={confidence:.3} contrast={contrast:.2} soft={soft:?}"
         );
     }
+    let oriented = OrientedRect::from_rect(rect);
     Some(Detection {
         rect,
+        oriented,
+        angle_deg: 0.0,
         ratio,
         aspect: rect.width as f64 / rect.height as f64,
         ratio_error,
@@ -208,6 +244,20 @@ pub fn detect_rgb(image: &RgbImage) -> Option<Detection> {
         snapped,
         confidence,
     })
+}
+
+fn border_is_clean_luma(luma: &[u8], width: usize, height: usize, rect: Rect) -> bool {
+    if !rect.contains_origin(width as u32, height as u32) {
+        return false;
+    }
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let x1 = rect.right() as usize;
+    let y1 = rect.bottom() as usize;
+    clean_side(luma, width, x0, y0, y1, true, true, x0 > 2)
+        && clean_side(luma, width, x1 - 1, y0, y1, true, false, x1 + 1 < width)
+        && clean_side(luma, width, y0, x0, x1, false, true, y0 > 2)
+        && clean_side(luma, width, y1 - 1, x0, x1, false, false, y1 + 1 < height)
 }
 
 /// True when every side of `rect` is closer to the photo interior than to the backdrop.
@@ -1073,4 +1123,1012 @@ fn downsample(luma: &[u8], width: usize, height: usize, scale: usize) -> (usize,
         }
     }
     (cw, ch, out)
+}
+
+// ---------------------------------------------------------------------------
+// Oriented (rotated) story cutout detection
+// ---------------------------------------------------------------------------
+
+fn detect_oriented(luma: &[u8], detail: &[u16], width: usize, height: usize) -> Option<Detection> {
+    let scale = (width.max(height) / 480).clamp(1, 3);
+    let (cw, ch, coarse) = downsample(luma, width, height, scale);
+    if cw < 48 || ch < 48 {
+        return None;
+    }
+
+    let pts = collect_edge_points(&coarse, cw, ch);
+    if pts.len() < 80 {
+        return None;
+    }
+
+    let angles = candidate_angles(&pts, cw, ch);
+    if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
+        eprintln!("oriented pts={} angles={angles:?}", pts.len());
+    }
+
+    let mut best: Option<(f64, Detection)> = None;
+    for angle_deg in angles {
+        let Some(coarse_oriented) = find_rect_in_rotated(&coarse, cw, ch, width, height, scale, angle_deg) else {
+            continue;
+        };
+        let Some((mut oriented, cover, inlier_weights)) = refine_oriented_full_res(luma, width, height, coarse_oriented) else {
+            continue;
+        };
+        if oriented.width < 32.0 || oriented.height < 32.0 {
+            continue;
+        }
+        // Reject degenerate candidates where fewer than 3 sides actually locked onto image edges.
+        let strong_sides = cover.iter().filter(|&&c| c >= 0.25).count();
+        if strong_sides < 3 {
+            continue;
+        }
+        let mean_cover = cover.iter().sum::<f64>() / 4.0;
+        if mean_cover < 0.30 {
+            continue;
+        }
+
+        // Check whether corners stay reasonably inside the frame (or clip only negligibly).
+        let corners = oriented.corners();
+        let margin = 12.0;
+        let out_of_bounds = corners.iter().any(|&(x, y)| {
+            x < -margin || y < -margin || x > width as f64 - 1.0 + margin || y > height as f64 - 1.0 + margin
+        });
+        if out_of_bounds {
+            continue;
+        }
+
+        // Inset anti-aliased blend rows/columns along each side in the rotated frame.
+        inset_oriented_blends(luma, width, height, &mut oriented);
+        if oriented.width < 32.0 || oriented.height < 32.0 {
+            continue;
+        }
+
+        let contrast = sharpness_ratio_oriented(detail, width, height, oriented);
+        if contrast < 1.04 {
+            if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
+                eprintln!("oriented reject contrast {contrast:.2} angle={:.2} {:?}", oriented.angle_deg, oriented);
+            }
+            continue;
+        }
+
+        // Check aspect ratio on the TRUE upright oriented dimensions.
+        let out_w = oriented.width.round().max(1.0) as u32;
+        let out_h = oriented.height.round().max(1.0) as u32;
+        let mut ratio = None;
+        let mut ratio_error = 0.0;
+        let mut confirmed = false;
+        if let Some((nearest, error)) = closest_ratio(out_w, out_h) {
+            ratio_error = error;
+            if within_confirmation(error) {
+                ratio = Some(nearest);
+                confirmed = true;
+            }
+        }
+
+        // Normalize angle to 0 if essentially axis-aligned.
+        let final_angle = if oriented.is_rotated() {
+            oriented.angle_deg
+        } else {
+            0.0
+        };
+        oriented.angle_deg = final_angle;
+        let rect = oriented.bounding_rect(width as u32, height as u32);
+        if !rect.contains_origin(width as u32, height as u32) {
+            continue;
+        }
+
+        let confidence = oriented_confidence(&cover, ratio_error, contrast);
+        let area_frac = (oriented.width * oriented.height) / (width as f64 * height as f64);
+        let min_cover = cover.iter().copied().fold(1.0f64, f64::min);
+        let rank = confidence * 0.55
+            + mean_cover * 0.25
+            + min_cover * 0.10
+            + area_frac.min(0.85) * 0.10
+            + if confirmed { 0.05 } else { 0.0 };
+
+        if std::env::var_os("PHOTO_TOOLS_DEBUG").is_some() {
+            eprintln!(
+                "oriented candidate angle={:.3} cx={:.1} cy={:.1} {:.1}x{:.1} cover={:.2},{:.2},{:.2},{:.2} weights={:.0},{:.0},{:.0},{:.0} contrast={contrast:.2} ratio={ratio:?} conf={confidence:.3} rank={rank:.3}",
+                oriented.angle_deg,
+                oriented.cx,
+                oriented.cy,
+                oriented.width,
+                oriented.height,
+                cover[0], cover[1], cover[2], cover[3],
+                inlier_weights[0], inlier_weights[1], inlier_weights[2], inlier_weights[3],
+            );
+        }
+
+        let candidate = Detection {
+            rect,
+            oriented,
+            angle_deg: final_angle,
+            ratio,
+            aspect: oriented.width / oriented.height,
+            ratio_error,
+            confirmed,
+            weak_edge: None,
+            snapped: false,
+            confidence,
+        };
+        if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
+            best = Some((rank, candidate));
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
+fn oriented_confidence(cover: &[f64; 4], ratio_error: f64, contrast: f64) -> f64 {
+    let mean_cover = cover.iter().sum::<f64>() / 4.0;
+    let min_cover = cover.iter().copied().fold(1.0f64, f64::min);
+    let edge_q = (0.7 * mean_cover + 0.3 * min_cover).clamp(0.0, 1.0);
+    let ratio_q = if ratio_error <= 0.01 {
+        1.0
+    } else {
+        (1.0 - ratio_error * 6.0).max(0.0)
+    };
+    let contrast_q = ((contrast - 1.0) / 1.5).clamp(0.0, 1.0);
+    (0.45 * edge_q + 0.30 * ratio_q + 0.25 * contrast_q).clamp(0.0, 1.0)
+}
+
+/// Extract sharp edge points (centered at image center) that have at least one quiet/blurred side.
+fn collect_edge_points(luma: &[u8], width: usize, height: usize) -> Vec<(f32, f32)> {
+    let mut grad = vec![0.0f32; width * height];
+    for y in 1..height - 1 {
+        let row = y * width;
+        for x in 1..width - 1 {
+            let gx = luma[row + x + 1] as f32 - luma[row + x - 1] as f32;
+            let gy = luma[row + width + x] as f32 - luma[row - width + x] as f32;
+            grad[row + x] = (gx * gx + gy * gy).sqrt() * 0.5;
+        }
+    }
+    let hcx = width as f32 * 0.5;
+    let hcy = height as f32 * 0.5;
+    let mut pts = Vec::new();
+    for y in 5..height.saturating_sub(5) {
+        let row = y * width;
+        for x in 5..width.saturating_sub(5) {
+            let g = grad[row + x];
+            if g < 5.0 {
+                continue;
+            }
+            let gx = (luma[row + x + 1] as f32 - luma[row + x - 1] as f32) * 0.5;
+            let gy = (luma[row + width + x] as f32 - luma[row - width + x] as f32) * 0.5;
+            let norm = (gx * gx + gy * gy).sqrt().max(1e-5);
+            let nx = gx / norm;
+            let ny = gy / norm;
+            let gp = grad[(y as f32 + ny).round() as usize * width + (x as f32 + nx).round() as usize];
+            let gm = grad[(y as f32 - ny).round() as usize * width + (x as f32 - nx).round() as usize];
+            if g < gp || g < gm {
+                continue;
+            }
+            let mut max_pos = 0.0f32;
+            let mut max_neg = 0.0f32;
+            for d in [2.0f32, 3.0, 4.0] {
+                let px = (x as f32 + nx * d).round() as isize;
+                let py = (y as f32 + ny * d).round() as isize;
+                if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+                    max_pos = max_pos.max(grad[py as usize * width + px as usize]);
+                }
+                let mx = (x as f32 - nx * d).round() as isize;
+                let my = (y as f32 - ny * d).round() as isize;
+                if mx >= 0 && my >= 0 && (mx as usize) < width && (my as usize) < height {
+                    max_neg = max_neg.max(grad[my as usize * width + mx as usize]);
+                }
+            }
+            let quiet = max_pos.min(max_neg);
+            let max_quiet = (3.5f32).max(g * 0.25);
+            if quiet <= max_quiet {
+                pts.push((x as f32 - hcx, y as f32 - hcy));
+            }
+        }
+    }
+    const MAX_PTS: usize = 8000;
+    if pts.len() > MAX_PTS {
+        let step = pts.len() / MAX_PTS + 1;
+        pts = pts.into_iter().step_by(step).collect();
+    }
+    pts
+}
+
+/// Radon histogram-energy sweep over `[-45°, +45°]` to find top distinct rotation peaks.
+fn candidate_angles(pts: &[(f32, f32)], width: usize, height: usize) -> Vec<f64> {
+    let diag = ((width * width + height * height) as f32).sqrt().ceil() as usize + 4;
+    let bin_w = 2.0f32;
+    let nb = (diag as f32 / bin_w).ceil() as usize + 4;
+    let off = (nb / 2) as isize;
+    let mut hu = vec![0u32; nb];
+    let mut hv = vec![0u32; nb];
+
+    let mut coarse_scores = Vec::with_capacity(181);
+    for step in -90..=90 {
+        let deg = step as f64 * 0.5;
+        let (s, c) = (deg.to_radians() as f32).sin_cos();
+        hu.fill(0);
+        hv.fill(0);
+        for &(rx, ry) in pts {
+            let u = ((rx * c + ry * s) / bin_w) as isize + off;
+            let v = ((-rx * s + ry * c) / bin_w) as isize + off;
+            if u >= 0 && (u as usize) < nb {
+                hu[u as usize] += 1;
+            }
+            if v >= 0 && (v as usize) < nb {
+                hv[v as usize] += 1;
+            }
+        }
+        let energy: u64 = hu.iter().map(|&n| (n as u64) * (n as u64)).sum::<u64>()
+            + hv.iter().map(|&n| (n as u64) * (n as u64)).sum::<u64>();
+        coarse_scores.push((energy, deg));
+    }
+    coarse_scores.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut peaks: Vec<f64> = Vec::new();
+    for &(_, deg) in &coarse_scores {
+        if peaks.iter().all(|&p| (p - deg).abs() >= 3.0) {
+            peaks.push(deg);
+            if peaks.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    // Refine each peak to ±0.15° using 1-pixel Radon bins.
+    let nb_fine = diag + 8;
+    let off_fine = (nb_fine / 2) as isize;
+    let mut hu_f = vec![0u32; nb_fine];
+    let mut hv_f = vec![0u32; nb_fine];
+    let mut refined = Vec::with_capacity(peaks.len());
+    for peak in peaks {
+        let mut best_deg = peak;
+        let mut best_e = 0u64;
+        for k in -10..=10 {
+            let deg = (peak + k as f64 * 0.15).clamp(-45.0, 45.0);
+            let (s, c) = (deg.to_radians() as f32).sin_cos();
+            hu_f.fill(0);
+            hv_f.fill(0);
+            for &(rx, ry) in pts {
+                let u = (rx * c + ry * s).round() as isize + off_fine;
+                let v = (-rx * s + ry * c).round() as isize + off_fine;
+                if u >= 0 && (u as usize) < nb_fine {
+                    hu_f[u as usize] += 1;
+                }
+                if v >= 0 && (v as usize) < nb_fine {
+                    hv_f[v as usize] += 1;
+                }
+            }
+            let energy: u64 = hu_f.iter().map(|&n| (n as u64) * (n as u64)).sum::<u64>()
+                + hv_f.iter().map(|&n| (n as u64) * (n as u64)).sum::<u64>();
+            if energy > best_e {
+                best_e = energy;
+                best_deg = deg;
+            }
+        }
+        refined.push(best_deg);
+    }
+    refined
+}
+
+/// Rotate the coarse luma image by `-angle_deg` and track valid interior pixels (avoiding frame borders).
+fn rotate_coarse(luma: &[u8], cw: usize, ch: usize, angle_deg: f64) -> (usize, usize, Vec<u8>, Vec<bool>) {
+    let rad = angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let ac = c.abs();
+    let as_ = s.abs();
+    let rw = (cw as f64 * ac + ch as f64 * as_).ceil() as usize + 2;
+    let rh = (cw as f64 * as_ + ch as f64 * ac).ceil() as usize + 2;
+    let cx_c = (cw as f64 - 1.0) * 0.5;
+    let cy_c = (ch as f64 - 1.0) * 0.5;
+    let cx_r = (rw as f64 - 1.0) * 0.5;
+    let cy_r = (rh as f64 - 1.0) * 0.5;
+
+    let mut out = vec![0u8; rw * rh];
+    let mut valid = vec![false; rw * rh];
+    let max_x = cw as f64 - 1.0;
+    let max_y = ch as f64 - 1.0;
+    let margin = 2.0;
+
+    for ry in 0..rh {
+        let ly = ry as f64 - cy_r;
+        let row = ry * rw;
+        for rx in 0..rw {
+            let lx = rx as f64 - cx_r;
+            let sx = cx_c + lx * c - ly * s;
+            let sy = cy_c + lx * s + ly * c;
+            if sx >= 0.0 && sy >= 0.0 && sx <= max_x && sy <= max_y {
+                out[row + rx] = sample_luma_bilinear(luma, cw, ch, sx, sy).round().clamp(0.0, 255.0) as u8;
+                valid[row + rx] = sx >= margin && sy >= margin && sx <= max_x - margin && sy <= max_y - margin;
+            }
+        }
+    }
+    (rw, rh, out, valid)
+}
+
+fn find_rect_in_rotated(
+    coarse: &[u8],
+    cw: usize,
+    ch: usize,
+    full_w: usize,
+    full_h: usize,
+    scale: usize,
+    angle_deg: f64,
+) -> Option<OrientedRect> {
+    let (rw, rh, rot, valid) = rotate_coarse(coarse, cw, ch, angle_deg);
+    let vertical = line_scores_masked(&rot, &valid, rw, rh, 0, rh, true, cw, ch);
+    let (left_r, right_r, _lv, _rv, y_span_lo, y_span_hi) =
+        best_vertical_pair_sized(&vertical, cw, ch)?;
+    let horizontal = line_scores_masked(&rot, &valid, rw, rh, left_r.saturating_add(1), right_r, false, cw, ch);
+    let (top_r, bottom_r, _tv, _bv) =
+        best_horizontal_pair_sized(&horizontal, ch, left_r, right_r, y_span_lo, y_span_hi)?;
+
+    if right_r <= left_r + 12 || bottom_r <= top_r + 12 {
+        return None;
+    }
+
+    // Map center of rotated coarse rect back to full-res source coords.
+    let rad = angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let cx_r = (rw as f64 - 1.0) * 0.5;
+    let cy_r = (rh as f64 - 1.0) * 0.5;
+    let lcx = (left_r + right_r) as f64 * 0.5 - cx_r;
+    let lcy = (top_r + bottom_r) as f64 * 0.5 - cy_r;
+    let cx_c = (cw as f64 - 1.0) * 0.5;
+    let cy_c = (ch as f64 - 1.0) * 0.5;
+    let scx = cx_c + lcx * c - lcy * s;
+    let scy = cy_c + lcx * s + lcy * c;
+
+    let full_cx = ((scx + 0.5) * scale as f64 - 0.5).clamp(0.0, full_w as f64 - 1.0);
+    let full_cy = ((scy + 0.5) * scale as f64 - 0.5).clamp(0.0, full_h as f64 - 1.0);
+    let full_rw = (right_r - left_r) as f64 * scale as f64;
+    let full_rh = (bottom_r - top_r) as f64 * scale as f64;
+
+    Some(OrientedRect {
+        cx: full_cx,
+        cy: full_cy,
+        width: full_rw,
+        height: full_rh,
+        angle_deg,
+    })
+}
+
+fn best_vertical_pair_sized(lines: &[Line], orig_w: usize, orig_h: usize) -> Option<(usize, usize, u32, u32, usize, usize)> {
+    let min_span = orig_w * 28 / 100;
+    let max_span = orig_w * 96 / 100;
+    let mut order: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].votes > 0).collect();
+    order.sort_by(|a, b| line_score(&lines[*b]).total_cmp(&line_score(&lines[*a])));
+    order.truncate(12);
+    let mut best: Option<(f32, usize, usize)> = None;
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            let (l, r) = if lines[order[i]].at < lines[order[j]].at {
+                (order[i], order[j])
+            } else {
+                (order[j], order[i])
+            };
+            let span = lines[r].at - lines[l].at;
+            if span < min_span || span > max_span {
+                continue;
+            }
+            let ov = overlap(lines[l].span_lo, lines[l].span_hi, lines[r].span_lo, lines[r].span_hi);
+            let shorter = (lines[l].span_hi - lines[l].span_lo).min(lines[r].span_hi - lines[r].span_lo).max(1);
+            if ov * 100 < shorter * 40 {
+                continue;
+            }
+            if lines[l].span_hi - lines[l].span_lo < orig_h * 12 / 100 {
+                continue;
+            }
+            let score = line_score(&lines[l]) + line_score(&lines[r]);
+            if best.map(|(s, _, _)| score > s).unwrap_or(true) {
+                best = Some((score, l, r));
+            }
+        }
+    }
+    let (_, l, r) = best?;
+    let y_lo = lines[l].span_lo.min(lines[r].span_lo);
+    let y_hi = lines[l].span_hi.max(lines[r].span_hi);
+    Some((lines[l].at, lines[r].at, lines[l].votes, lines[r].votes, y_lo, y_hi))
+}
+
+fn best_horizontal_pair_sized(
+    lines: &[Line],
+    orig_h: usize,
+    left: usize,
+    right: usize,
+    y_span_lo: usize,
+    y_span_hi: usize,
+) -> Option<(usize, usize, u32, u32)> {
+    best_horizontal_pair(lines, orig_h, left, right, y_span_lo, y_span_hi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn line_scores_masked(
+    luma: &[u8],
+    valid: &[bool],
+    rw: usize,
+    rh: usize,
+    range_lo: usize,
+    range_hi: usize,
+    vertical: bool,
+    orig_w: usize,
+    orig_h: usize,
+) -> Vec<Line> {
+    if vertical {
+        (2..rw.saturating_sub(2))
+            .filter_map(|x| {
+                let mut votes = 0u32;
+                let mut ys = Vec::new();
+                for y in 2..rh.saturating_sub(2) {
+                    let i = y * rw + x;
+                    if !valid[i] || !valid[i - 2] || !valid[i + 2] {
+                        continue;
+                    }
+                    let here = step_x(luma, rw, x, y);
+                    if here < 4 {
+                        continue;
+                    }
+                    if here >= step_x(luma, rw, x - 1, y) && here >= step_x(luma, rw, x + 1, y) {
+                        votes += 1;
+                        ys.push(y);
+                    }
+                }
+                finish_line_masked(x, votes, &ys, (orig_h / 20).max(12) as u32, true, luma, valid, rw, rh, orig_w, orig_h)
+            })
+            .collect()
+    } else {
+        let x0 = range_lo.max(2);
+        let x1 = range_hi.min(rw.saturating_sub(2));
+        if x1 <= x0 + 4 {
+            return Vec::new();
+        }
+        (2..rh.saturating_sub(2))
+            .filter_map(|y| {
+                let mut votes = 0u32;
+                let mut xs = Vec::new();
+                for x in x0..x1 {
+                    let i = y * rw + x;
+                    if !valid[i] || !valid[i - 2 * rw] || !valid[i + 2 * rw] {
+                        continue;
+                    }
+                    let here = step_y(luma, rw, x, y);
+                    if here < 4 {
+                        continue;
+                    }
+                    if here >= step_y(luma, rw, x, y - 1) && here >= step_y(luma, rw, x, y + 1) {
+                        votes += 1;
+                        xs.push(x);
+                    }
+                }
+                let min_votes = ((x1 - x0) / 8).max(12) as u32;
+                finish_line_masked(y, votes, &xs, min_votes, false, luma, valid, rw, rh, orig_w, orig_h)
+            })
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_line_masked(
+    at: usize,
+    votes: u32,
+    samples: &[usize],
+    min_votes: u32,
+    vertical: bool,
+    luma: &[u8],
+    valid: &[bool],
+    rw: usize,
+    rh: usize,
+    orig_w: usize,
+    orig_h: usize,
+) -> Option<Line> {
+    if votes < min_votes || samples.len() < 8 {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let lo = sorted[sorted.len() / 10];
+    let hi = sorted[sorted.len() * 9 / 10];
+    let span = hi.saturating_sub(lo);
+    let min_span = if vertical { orig_h * 12 / 100 } else { orig_w * 22 / 100 };
+    if span < min_span {
+        return None;
+    }
+    if votes * 5 < span as u32 {
+        return None;
+    }
+    let (outside, inside) = if vertical {
+        let left = mean_detail_cols_masked(luma, valid, rw, at.saturating_sub(5), at, lo, hi);
+        let right = mean_detail_cols_masked(luma, valid, rw, at, (at + 5).min(rw), lo, hi);
+        if right > left { (left, right) } else { (right, left) }
+    } else {
+        let above = mean_detail_rows_masked(luma, valid, rw, rh, at.saturating_sub(5), at, lo, hi);
+        let below = mean_detail_rows_masked(luma, valid, rw, rh, at, (at + 5).min(rh), lo, hi);
+        if below > above { (above, below) } else { (below, above) }
+    };
+    if outside > 3.0 && inside > 3.0 && inside < outside * 1.35 {
+        return None;
+    }
+    let contrast = (inside - outside).abs().max(0.15);
+    Some(Line {
+        at,
+        votes,
+        span_lo: lo,
+        span_hi: hi,
+        contrast,
+    })
+}
+
+fn mean_detail_cols_masked(luma: &[u8], valid: &[bool], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> f32 {
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for y in y0..y1 {
+        let row = y * width;
+        for x in x0..x1.saturating_sub(1) {
+            if valid[row + x] && valid[row + x + 1] {
+                sum += step_x(luma, width, x + 1, y) as u64;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 { 0.0 } else { sum as f32 / n as f32 }
+}
+
+fn mean_detail_rows_masked(luma: &[u8], valid: &[bool], width: usize, height: usize, y0: usize, y1: usize, x0: usize, x1: usize) -> f32 {
+    if y1 <= y0 || x1 <= x0 {
+        return 0.0;
+    }
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for y in y0..y1.saturating_sub(1).min(height.saturating_sub(1)) {
+        let row = y * width;
+        for x in x0..x1 {
+            if valid[row + x] && valid[row + width + x] {
+                sum += step_y(luma, width, x, y + 1) as u64;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 { 0.0 } else { sum as f32 / n as f32 }
+}
+
+/// Iteratively refine `(cx, cy, width, height, angle_deg)` directly on the full-resolution luma image.
+fn refine_oriented_full_res(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    mut oriented: OrientedRect,
+) -> Option<(OrientedRect, [f64; 4], [f64; 4])> {
+    let mut last_cover = [0.0f64; 4];
+    let mut last_weights = [0.0f64; 4];
+    let searches = [14.0f64, 7.0, 4.0];
+
+    for (iter, &search) in searches.iter().enumerate() {
+        let sides = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+        let mut fits = [None; 4];
+        let mut delta_angle_num = 0.0f64;
+        let mut delta_angle_den = 0.0f64;
+
+        for (idx, &side) in sides.iter().enumerate() {
+            if let Some(fit) = fit_edge_line(luma, width, height, oriented, side, search) {
+                // Convert each side's local slope into a consistent CW angle update Δθ.
+                let da = match side {
+                    Edge::Left => -fit.slope.atan(),
+                    Edge::Right => fit.slope.atan(),
+                    Edge::Top => fit.slope.atan(),
+                    Edge::Bottom => -fit.slope.atan(),
+                };
+                if fit.cover >= 0.20 {
+                    delta_angle_num += da * fit.weight;
+                    delta_angle_den += fit.weight;
+                }
+                last_cover[idx] = fit.cover;
+                last_weights[idx] = fit.weight;
+                fits[idx] = Some(fit);
+            } else {
+                last_cover[idx] = 0.0;
+                last_weights[idx] = 0.0;
+            }
+        }
+
+        let b_left = fits[0].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+        let b_right = fits[1].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+        let b_top = fits[2].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+        let b_bottom = fits[3].filter(|f| f.cover >= 0.15).map(|f| f.intercept).unwrap_or(0.0);
+
+        let lx_min = -oriented.width * 0.5 + b_left;
+        let lx_max = oriented.width * 0.5 - b_right;
+        let ly_min = -oriented.height * 0.5 + b_top;
+        let ly_max = oriented.height * 0.5 - b_bottom;
+
+        let new_w = lx_max - lx_min;
+        let new_h = ly_max - ly_min;
+        if new_w < 32.0 || new_h < 32.0 {
+            return None;
+        }
+        let dcx = (lx_min + lx_max) * 0.5;
+        let dcy = (ly_min + ly_max) * 0.5;
+        let (ncx, ncy) = oriented.local_to_source(dcx, dcy);
+        oriented.cx = ncx;
+        oriented.cy = ncy;
+        oriented.width = new_w;
+        oriented.height = new_h;
+
+        if delta_angle_den > 0.0 {
+            let step_deg = (delta_angle_num / delta_angle_den).to_degrees().clamp(-3.0, 3.0);
+            let damping = if iter == 0 { 1.0 } else { 0.85 };
+            oriented.angle_deg = (oriented.angle_deg + step_deg * damping).clamp(-45.0, 45.0);
+        }
+    }
+    Some((oriented, last_cover, last_weights))
+}
+
+#[derive(Clone, Copy)]
+struct LineFit {
+    slope: f64,
+    intercept: f64,
+    cover: f64,
+    weight: f64,
+}
+
+/// Fit a straight line `d(t) = slope * t + intercept` (inward offset vs tangent coordinate `t`)
+/// across one side of `oriented` using sub-pixel perpendicular edge sampling + consensus IRLS.
+fn fit_edge_line(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    oriented: OrientedRect,
+    side: Edge,
+    search: f64,
+) -> Option<LineFit> {
+    let rad = oriented.angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let (span, half_perp, is_vert, inward_pos) = match side {
+        Edge::Left => (oriented.height, oriented.width * 0.5, true, true),
+        Edge::Right => (oriented.height, oriented.width * 0.5, true, false),
+        Edge::Top => (oriented.width, oriented.height * 0.5, false, true),
+        Edge::Bottom => (oriented.width, oriented.height * 0.5, false, false),
+    };
+
+    let sample_at = |t: f64, d: f64| -> Option<f64> {
+        let (lx, ly) = if is_vert {
+            if inward_pos {
+                (-half_perp + d, t)
+            } else {
+                (half_perp - d, t)
+            }
+        } else if inward_pos {
+            (t, -half_perp + d)
+        } else {
+            (t, half_perp - d)
+        };
+        let sx = oriented.cx + lx * c - ly * s;
+        let sy = oriented.cy + lx * s + ly * c;
+        if sx < 1.0 || sy < 1.0 || sx > width as f64 - 2.0 || sy > height as f64 - 2.0 {
+            return None;
+        }
+        Some(sample_luma_bilinear(luma, width, height, sx, sy))
+    };
+
+    let n_samples = 120usize;
+    let t_max = span * 0.44;
+    let step = 0.5f64;
+    let n_d = ((search * 2.0) / step).round() as i32;
+    let mut grad_buf = vec![0.0f64; (n_d + 1) as usize];
+    let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(n_samples);
+
+    for i in 0..n_samples {
+        let frac = if n_samples > 1 { i as f64 / (n_samples - 1) as f64 } else { 0.5 };
+        let t = -t_max + frac * (2.0 * t_max);
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = 0.0f64;
+
+        for k in 0..=n_d {
+            let d = -search + k as f64 * step;
+            let (Some(lp), Some(lm)) = (sample_at(t, d + 0.5), sample_at(t, d - 0.5)) else {
+                grad_buf[k as usize] = 0.0;
+                continue;
+            };
+            let g = (lp - lm).abs();
+            grad_buf[k as usize] = g;
+            if g < 5.0 {
+                continue;
+            }
+            // Measure quietness on the outward (backdrop) side.
+            let mut q_out = 0.0f64;
+            let mut q_ok = true;
+            for od in [2.5f64, 3.5, 4.5] {
+                if let (Some(a), Some(b)) = (sample_at(t, d - od), sample_at(t, d - od - 1.0)) {
+                    q_out = q_out.max((a - b).abs());
+                } else {
+                    q_ok = false;
+                }
+            }
+            if !q_ok || (q_out > 4.5 && q_out > g * 0.50) {
+                continue;
+            }
+            let dist_penalty = 1.0 - (d.abs() / (search * 2.5)).min(0.4);
+            let score = g * dist_penalty / (1.0 + 0.12 * q_out);
+            if score > best_score {
+                best_score = score;
+                best_idx = Some(k as usize);
+            }
+        }
+
+        if let Some(k) = best_idx {
+            let mut d = -search + k as f64 * step;
+            // Sub-pixel parabolic refinement around peak gradient.
+            if k > 0 && k < n_d as usize {
+                let g0 = grad_buf[k - 1];
+                let g1 = grad_buf[k];
+                let g2 = grad_buf[k + 1];
+                let denom = g0 - 2.0 * g1 + g2;
+                if denom.abs() > 1e-3 {
+                    let shift = 0.5 * (g0 - g2) / denom;
+                    d += shift.clamp(-0.5, 0.5) * step;
+                }
+            }
+            samples.push((t, d, grad_buf[k]));
+        }
+    }
+
+    if samples.len() < 12 {
+        return None;
+    }
+
+    // Coarse consensus line via 1D slope sweep + median intercept (immune to outliers and residual tilt).
+    let mut best_slope = 0.0f64;
+    let mut best_intercept = 0.0f64;
+    let mut best_support = 0.0f64;
+    let mut res_buf = Vec::with_capacity(samples.len());
+    for si in -20..=20 {
+        let slope = si as f64 * 0.002;
+        res_buf.clear();
+        for &(t, d, _) in &samples {
+            res_buf.push(d - slope * t);
+        }
+        res_buf.sort_by(|a, b| a.total_cmp(b));
+        let med = res_buf[res_buf.len() / 2];
+        let mut sup = 0.0f64;
+        for &(t, d, g) in &samples {
+            let r = (d - (slope * t + med)).abs();
+            if r < 2.0 {
+                sup += (1.0 - r * 0.4) * g.min(40.0);
+            }
+        }
+        if sup > best_support {
+            best_support = sup;
+            best_slope = slope;
+            best_intercept = med;
+        }
+    }
+
+    // 2 rounds of IRLS (weighted least squares with Tukey-like falloff).
+    let mut slope = best_slope;
+    let mut intercept = best_intercept;
+    let mut inliers = 0usize;
+    let mut total_w = 0.0f64;
+    for round in 0..2 {
+        let tol = if round == 0 { 2.5 } else { 1.8 };
+        let mut sw = 0.0f64;
+        let mut st = 0.0f64;
+        let mut sd = 0.0f64;
+        let mut stt = 0.0f64;
+        let mut std_ = 0.0f64;
+        let mut count = 0usize;
+        for &(t, d, g) in &samples {
+            let r = (d - (slope * t + intercept)).abs();
+            if r >= tol {
+                continue;
+            }
+            let u = r / tol;
+            let w = (1.0 - u * u).powi(2) * g.min(50.0);
+            sw += w;
+            st += w * t;
+            sd += w * d;
+            stt += w * t * t;
+            std_ += w * t * d;
+            count += 1;
+        }
+        let denom = sw * stt - st * st;
+        if count < 10 || denom.abs() < 1e-6 {
+            break;
+        }
+        slope = (sw * std_ - st * sd) / denom;
+        intercept = (sd - slope * st) / sw;
+        inliers = count;
+        total_w = sw;
+    }
+
+    if inliers < 10 {
+        return None;
+    }
+    Some(LineFit {
+        slope,
+        intercept,
+        cover: inliers as f64 / n_samples as f64,
+        weight: total_w,
+    })
+}
+
+/// Pull each side of `oriented` inward by up to 2.5 px (0.5 px steps) when the edge still sits in the blend ramp.
+fn inset_oriented_blends(luma: &[u8], width: usize, height: usize, oriented: &mut OrientedRect) {
+    let sides = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
+    let mut insets = [0.0f64; 4];
+
+    for (idx, &side) in sides.iter().enumerate() {
+        for step_i in 0..5 {
+            let d = step_i as f64 * 0.5;
+            if blend_oriented_side(luma, width, height, *oriented, side, d) {
+                insets[idx] = d + 0.5;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let lx_min = -oriented.width * 0.5 + insets[0];
+    let lx_max = oriented.width * 0.5 - insets[1];
+    let ly_min = -oriented.height * 0.5 + insets[2];
+    let ly_max = oriented.height * 0.5 - insets[3];
+    if lx_max - lx_min > 24.0 && ly_max - ly_min > 24.0 {
+        let dcx = (lx_min + lx_max) * 0.5;
+        let dcy = (ly_min + ly_max) * 0.5;
+        let (ncx, ncy) = oriented.local_to_source(dcx, dcy);
+        oriented.cx = ncx;
+        oriented.cy = ncy;
+        oriented.width = lx_max - lx_min;
+        oriented.height = ly_max - ly_min;
+    }
+}
+
+fn blend_oriented_side(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    oriented: OrientedRect,
+    side: Edge,
+    d: f64,
+) -> bool {
+    let rad = oriented.angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let (span, half_perp, is_vert, inward_pos) = match side {
+        Edge::Left => (oriented.height, oriented.width * 0.5, true, true),
+        Edge::Right => (oriented.height, oriented.width * 0.5, true, false),
+        Edge::Top => (oriented.width, oriented.height * 0.5, false, true),
+        Edge::Bottom => (oriented.width, oriented.height * 0.5, false, false),
+    };
+    let sample_at = |t: f64, off: f64| -> Option<f64> {
+        let (lx, ly) = if is_vert {
+            if inward_pos { (-half_perp + off, t) } else { (half_perp - off, t) }
+        } else if inward_pos {
+            (t, -half_perp + off)
+        } else {
+            (t, half_perp - off)
+        };
+        let sx = oriented.cx + lx * c - ly * s;
+        let sy = oriented.cy + lx * s + ly * c;
+        if sx < 0.0 || sy < 0.0 || sx > width as f64 - 1.0 || sy > height as f64 - 1.0 {
+            return None;
+        }
+        Some(sample_luma_bilinear(luma, width, height, sx, sy))
+    };
+
+    let n = 60usize;
+    let t_max = span * 0.45;
+    let mut blended = 0u32;
+    let mut counted = 0u32;
+    let mut ramp_sum = 0.0f64;
+    let mut inner_sum = 0.0f64;
+    let mut ramp_n = 0u32;
+    for i in 0..n {
+        let t = -t_max + (i as f64 / (n - 1) as f64) * 2.0 * t_max;
+        let (Some(edge), Some(in1), Some(in2), Some(in3), Some(in4), Some(outside)) = (
+            sample_at(t, d),
+            sample_at(t, d + 1.0),
+            sample_at(t, d + 2.0),
+            sample_at(t, d + 3.0),
+            sample_at(t, d + 4.0),
+            sample_at(t, d - 2.5),
+        ) else {
+            continue;
+        };
+        ramp_sum += (in1 - edge).abs();
+        inner_sum += (in4 - in3).abs().max((in3 - in2).abs());
+        ramp_n += 1;
+        let jump = (in4 - outside).abs();
+        if jump >= 8.0 {
+            counted += 1;
+            let rem = (edge - in4).abs();
+            let from_out = (edge - outside).abs();
+            if rem > jump * 0.25 && from_out < jump * 1.15 {
+                blended += 1;
+            }
+        }
+    }
+    if counted >= 8 && blended * 2 >= counted {
+        return true;
+    }
+    // Also detect the tail of an anti-aliased/JPEG-ringing seam where the
+    // inward-facing step is still noticeably steeper than the interior 2 px in.
+    if ramp_n >= 16 {
+        let ramp_mean = ramp_sum / ramp_n as f64;
+        let inner_mean = inner_sum / ramp_n as f64;
+        if ramp_mean > 6.0 && ramp_mean > inner_mean * 1.65 {
+            return true;
+        }
+    }
+    false
+}
+
+fn sharpness_ratio_oriented(detail: &[u16], width: usize, height: usize, oriented: OrientedRect) -> f64 {
+    let rad = oriented.angle_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let hw = oriented.width * 0.5;
+    let hh = oriented.height * 0.5;
+    let step_x = (oriented.width / 60.0).max(1.0);
+    let step_y = (oriented.height / 60.0).max(1.0);
+
+    let mut inside = 0u64;
+    let mut inside_n = 0u64;
+    let mut ly = -hh;
+    while ly <= hh {
+        let mut lx = -hw;
+        while lx <= hw {
+            let sx = (oriented.cx + lx * c - ly * s).round() as isize;
+            let sy = (oriented.cy + lx * s + ly * c).round() as isize;
+            if sx >= 0 && sy >= 0 && (sx as usize) < width && (sy as usize) < height {
+                inside += detail[sy as usize * width + sx as usize] as u64;
+                inside_n += 1;
+            }
+            lx += step_x;
+        }
+        ly += step_y;
+    }
+
+    let gap = 6.0;
+    let pad = 12.0;
+    let mut outside = 0u64;
+    let mut outside_n = 0u64;
+    let mut ly = -(hh + gap + pad);
+    while ly <= hh + gap + pad {
+        let mut lx = -(hw + gap + pad);
+        while lx <= hw + gap + pad {
+            let near = lx.abs() <= hw + gap && ly.abs() <= hh + gap;
+            if !near {
+                let sx = (oriented.cx + lx * c - ly * s).round() as isize;
+                let sy = (oriented.cy + lx * s + ly * c).round() as isize;
+                if sx >= 0 && sy >= 0 && (sx as usize) < width && (sy as usize) < height {
+                    outside += detail[sy as usize * width + sx as usize] as u64;
+                    outside_n += 1;
+                }
+            }
+            lx += step_x;
+        }
+        ly += step_y;
+    }
+    if inside_n == 0 || outside_n == 0 {
+        return 1.0;
+    }
+    let out_mean = outside as f64 / outside_n as f64;
+    if out_mean < 1e-6 {
+        return 10.0;
+    }
+    (inside as f64 / inside_n as f64) / out_mean
+}
+
+fn sample_luma_bilinear(luma: &[u8], width: usize, height: usize, x: f64, y: f64) -> f64 {
+    let x = x.clamp(0.0, width as f64 - 1.0);
+    let y = y.clamp(0.0, height as f64 - 1.0);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let v00 = luma[y0 * width + x0] as f64;
+    let v10 = luma[y0 * width + x1] as f64;
+    let v01 = luma[y1 * width + x0] as f64;
+    let v11 = luma[y1 * width + x1] as f64;
+    (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy
 }

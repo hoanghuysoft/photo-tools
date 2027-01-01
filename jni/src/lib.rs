@@ -4,11 +4,12 @@
 //! a JPEG and exports the crop the UI already chose.
 
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
-use jni::sys::{jbyteArray, jint, jstring};
+use jni::sys::{jbyteArray, jdouble, jint, jstring};
 use jni::JNIEnv;
 use photo_tools_core::{
-    decode_rgb, detect_rgb, export, geometry, is_low_confidence, optimise_image_reporting,
-    parse_request, with_avif_hook, ExportMode, Rect, RgbImage,
+    decode_rgb, detect_rgb, export, export_oriented, geometry, is_low_confidence,
+    optimise_image_reporting, parse_request, with_avif_hook, ExportMode, OrientedRect, Rect,
+    RgbImage,
 };
 
 fn throw(env: &mut JNIEnv, message: &str) {
@@ -60,11 +61,16 @@ fn analysis_json(jpeg: &[u8]) -> Result<String, String> {
                 None => "null".to_string(),
             };
             format!(
-                r#"{{"ok":true,{base},"x":{},"y":{},"width":{},"height":{},"ratio":{ratio},"confirmed":{},"weakEdge":{weak},"snapped":{},"aspect":{:.6},"confidence":{:.4},"lowConfidence":{}}}"#,
+                r#"{{"ok":true,{base},"x":{},"y":{},"width":{},"height":{},"angleDeg":{:.4},"orientedCx":{:.3},"orientedCy":{:.3},"orientedWidth":{:.3},"orientedHeight":{:.3},"ratio":{ratio},"confirmed":{},"weakEdge":{weak},"snapped":{},"aspect":{:.6},"confidence":{:.4},"lowConfidence":{}}}"#,
                 found.rect.x,
                 found.rect.y,
                 found.rect.width,
                 found.rect.height,
+                found.angle_deg,
+                found.oriented.cx,
+                found.oriented.cy,
+                found.oriented.width,
+                found.oriented.height,
                 found.confirmed,
                 found.snapped,
                 found.aspect,
@@ -112,12 +118,7 @@ fn export_bytes<'local>(
     let bytes = env
         .convert_byte_array(jpeg)
         .map_err(|error| error.to_string())?;
-    let mode = match mode {
-        0 => ExportMode::Lossless,
-        1 => ExportMode::ExactJpeg,
-        2 => ExportMode::Png,
-        other => return Err(format!("unknown export mode {other}")),
-    };
+    let mode = parse_export_mode(mode)?;
     let rect = Rect {
         x: x as u32,
         y: y as u32,
@@ -127,6 +128,73 @@ fn export_bytes<'local>(
     let encoded = export(&bytes, rect, mode).map_err(|error| error.message)?;
     env.byte_array_from_slice(&encoded)
         .map_err(|error| error.to_string())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_rs_phototools_PhotoNative_exportOriented<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    jpeg: JByteArray<'local>,
+    cx: jdouble,
+    cy: jdouble,
+    width: jdouble,
+    height: jdouble,
+    angle_deg: jdouble,
+    mode: jint,
+) -> jbyteArray {
+    match export_oriented_bytes(&mut env, jpeg, cx, cy, width, height, angle_deg, mode) {
+        Ok(value) => value.into_raw(),
+        Err(message) => {
+            throw(&mut env, &message);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_oriented_bytes<'local>(
+    env: &mut JNIEnv<'local>,
+    jpeg: JByteArray<'local>,
+    cx: jdouble,
+    cy: jdouble,
+    width: jdouble,
+    height: jdouble,
+    angle_deg: jdouble,
+    mode: jint,
+) -> Result<JByteArray<'local>, String> {
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !angle_deg.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return Err("invalid oriented crop".into());
+    }
+    let bytes = env
+        .convert_byte_array(jpeg)
+        .map_err(|error| error.to_string())?;
+    let mode = parse_export_mode(mode)?;
+    let oriented = OrientedRect {
+        cx,
+        cy,
+        width,
+        height,
+        angle_deg,
+    };
+    let encoded = export_oriented(&bytes, oriented, mode).map_err(|error| error.message)?;
+    env.byte_array_from_slice(&encoded)
+        .map_err(|error| error.to_string())
+}
+
+fn parse_export_mode(mode: jint) -> Result<ExportMode, String> {
+    match mode {
+        0 => Ok(ExportMode::Lossless),
+        1 => Ok(ExportMode::ExactJpeg),
+        2 => Ok(ExportMode::Png),
+        other => Err(format!("unknown export mode {other}")),
+    }
 }
 
 #[no_mangle]
