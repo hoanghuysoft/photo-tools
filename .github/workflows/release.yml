@@ -28,7 +28,8 @@ permissions:
 
 jobs:
   release-unsigned-apk:
-    runs-on: ubuntu-latest
+    # ubuntu-24.04 ships nasm 2.16; ubuntu-latest (26.04) ships nasm 3.01 which breaks libaom-sys 0.17.2.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
